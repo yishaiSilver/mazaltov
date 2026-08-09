@@ -23,6 +23,9 @@ scene-core = { path = "../scene-core" }
 # The shared deep-space backdrop (ground + parallax stars).
 background-core = { path = "../background-core" }
 sun-core = { path = "../sun-core" }
+# THE comet renderer — orbit + head — shared verbatim with the comets `solar`
+# hangs inside a system. An rlib, not the `solar` cdylib, for the usual reason.
+comet-core = { path = "../comet-core" }
 # Raw C-ABI alloc/dealloc + opaque-handle glue for wasm.rs (exports no symbols
 # itself, so the wasm export set is unchanged). Plain dep: also in the wasm build.
 wasm-abi = { path = "../wasm-abi" }

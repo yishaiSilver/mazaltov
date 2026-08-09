@@ -223,8 +223,45 @@ void main() {
     const FS_POINT = `#version 300 es
 precision highp float; in vec3 v_col; out vec4 fragColor;
 void main() { fragColor = vec4(v_col, 1.0); }`;
+    // The three instanced-quad vertex shaders, copied from
+    // crates/solar/web/index.html — each is the instance-record layout its
+    // crate's `.glsl` header documents.
+    const VS_SPECK = `#version 300 es
+layout(location = 0) in vec3 a_rect; layout(location = 1) in vec3 a_col;
+uniform vec2 u_view; out vec3 v_col;
+void main() {
+  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 p = a_rect.xy + c * a_rect.z;
+  v_col = a_col;
+  gl_Position = vec4(p.x / u_view.x * 2.0 - 1.0, 1.0 - p.y / u_view.y * 2.0, 0.0, 1.0);
+}`;
+    const VS_ROCK = `#version 300 es
+layout(location = 0) in vec4 a_body; layout(location = 1) in vec4 a_tint;
+layout(location = 2) in vec4 a_ofs;  layout(location = 3) in vec4 a_light;
+uniform vec2 u_view;
+out vec3 v_body; out vec4 v_tint; out vec4 v_ofs; out vec3 v_light;
+void main() {
+  vec2 lo = floor(a_body.xy - a_body.w);
+  vec2 hi = ceil(a_body.xy + a_body.w) + 1.0;
+  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 p = mix(lo, hi, c);
+  v_body = a_body.xyz; v_tint = a_tint; v_ofs = a_ofs; v_light = a_light.xyz;
+  gl_Position = vec4(p.x / u_view.x * 2.0 - 1.0, 1.0 - p.y / u_view.y * 2.0, 0.0, 1.0);
+}`;
+    const VS_SPLAT = `#version 300 es
+layout(location = 0) in vec3 a_disc; layout(location = 1) in vec3 a_col;
+uniform vec2 u_view; out vec3 v_col; out vec3 v_disc;
+void main() {
+  vec2 lo, hi;
+  if (a_disc.z < 0.6) { lo = floor(a_disc.xy); hi = lo + 1.0; }
+  else { lo = floor(a_disc.xy - a_disc.z); hi = ceil(a_disc.xy + a_disc.z); }
+  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 p = mix(lo, hi, c);
+  v_col = a_col; v_disc = a_disc;
+  gl_Position = vec4(p.x / u_view.x * 2.0 - 1.0, 1.0 - p.y / u_view.y * 2.0, 0.0, 1.0);
+}`;
 
-    let progBg, progStar, progPlanet, progOrbit;
+    let progBg, progStar, progPlanet, progOrbit, progSpeck, progRock, progSplat;
     try {
       const pre = srcOf(wasm, 0) + srcOf(wasm, 1);
       progBg = mkProgram(gl, VS_FULL, pre + srcOf(wasm, 2), "backdrop", ["B", "u_vh"]);
@@ -233,18 +270,27 @@ void main() { fragColor = vec4(v_col, 1.0); }`;
       progPlanet = mkProgram(gl, VS_QUAD, pre + srcOf(wasm, 4), "planet",
         ["U", "u_seed", "u_feat", "u_size", "u_vh", "u_palette", "u_rect", "u_view"]);
       progOrbit = mkProgram(gl, VS_POINT, FS_POINT, "orbit", ["u_view", "u_size"]);
+      progSpeck = mkProgram(gl, VS_SPECK, pre + srcOf(wasm, 5), "speck", ["u_view", "u_vh"]);
+      progRock = mkProgram(gl, VS_ROCK, pre + srcOf(wasm, 6), "rock", ["u_view", "u_vh"]);
+      progSplat = mkProgram(gl, VS_SPLAT, pre + srcOf(wasm, 7), "splat", ["u_view", "u_vh"]);
     } catch (e) { return { fatal: String(e.message || e) }; }
 
     const bgLen = wasm.gl_backdrop_len();
     const stride = wasm.gl_body_stride(), header = wasm.gl_body_header();
-    const maxB = wasm.gl_max_bodies(), orbCap = 16 * 220, starCap = 24000;
+    const maxB = wasm.gl_max_bodies(), orbCap = wasm.gl_orbit_cap(), starCap = 24000;
     const ptStride = wasm.gl_point_stride();
+    const speckStride = wasm.gl_speck_stride(), rockStride = wasm.gl_rock_stride();
+    const splatStride = wasm.gl_splat_stride();
+    const maxRocks = wasm.gl_max_rocks(), splatCap = wasm.gl_splat_cap();
     const glFeat = wasm.gl_feat();
     const n = W * H * 4;
     const bufPtr = wasm.alloc(n);
     const bgPtr = wasm.alloc(bgLen * 4);
     const ptPtr = wasm.alloc((orbCap + starCap) * ptStride * 4);
     const bodyPtr = wasm.alloc(maxB * stride * 4);
+    const speckPtr = wasm.alloc(maxRocks * speckStride * 4);
+    const rockPtr = wasm.alloc(maxRocks * rockStride * 4);
+    const splatPtr = wasm.alloc(splatCap * splatStride * 4);
     const raw = new Uint8Array(n), flipped = new Uint8Array(n);
 
     const vao = gl.createVertexArray(), vbo = gl.createBuffer();
@@ -255,6 +301,45 @@ void main() { fragColor = vec4(v_col, 1.0); }`;
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 3, gl.FLOAT, false, ptStride * 4, 8);
     gl.bindVertexArray(null);
+
+    // Instanced-quad meshes, as in the demo: every attribute has divisor 1 and
+    // the quad's corners come from gl_VertexID.
+    const mkInst = (istride, comps) => {
+      const v = gl.createVertexArray(), b = gl.createBuffer();
+      gl.bindVertexArray(v);
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      let off = 0;
+      comps.forEach((size, i) => {
+        gl.enableVertexAttribArray(i);
+        gl.vertexAttribPointer(i, size, gl.FLOAT, false, istride * 4, off * 4);
+        gl.vertexAttribDivisor(i, 1);
+        off += size;
+      });
+      gl.bindVertexArray(null);
+      return { vao: v, vbo: b };
+    };
+    const speckMesh = mkInst(speckStride, [3, 3]);
+    const rockMesh = mkInst(rockStride, [4, 4, 4, 4]);
+    const splatMesh = mkInst(splatStride, [3, 3]);
+    const drawInst = (prog, mesh, ptr, count, istride) => {
+      if (count <= 0) return;
+      gl.bindVertexArray(mesh.vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(wasm.memory.buffer, ptr, count * istride), gl.DYNAMIC_DRAW);
+      gl.useProgram(prog);
+      gl.uniform2f(prog.loc.u_view, W, H);
+      gl.uniform1i(prog.loc.u_vh, H);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+      gl.bindVertexArray(null);
+    };
+    const beltHalf = (sys, near, cx, cy, zoom, t) => {
+      gl.disable(gl.BLEND);
+      const ns = wasm.gl_belt_specks(sys, speckPtr, maxRocks, W, H, cx, cy, zoom, t, near);
+      drawInst(progSpeck, speckMesh, speckPtr, ns, speckStride);
+      const nr = wasm.gl_belt_rocks(sys, rockPtr, maxRocks, W, H, cx, cy, zoom, t, near);
+      drawInst(progRock, rockMesh, rockPtr, nr, rockStride);
+      return ns + nr;
+    };
 
     // Mirrors `renderGLScene` in crates/solar/web/index.html.
     function drawScene(sys, cx, cy, zoom, bgx, bgy, tO, tS, tU) {
@@ -281,6 +366,8 @@ void main() { fragColor = vec4(v_col, 1.0); }`;
         gl.bindVertexArray(null);
       }
 
+      beltHalf(sys, 0, cx, cy, zoom, tO);
+
       const nb = wasm.gl_bodies(sys, bodyPtr, W, H, cx, cy, zoom, tO, tS, tU);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -303,6 +390,14 @@ void main() { fragColor = vec4(v_col, 1.0); }`;
         }
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
+
+      beltHalf(sys, 1, cx, cy, zoom, tO);
+
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      const nsp = wasm.gl_comet_splats(sys, splatPtr, splatCap, W, H, cx, cy, zoom, tO);
+      drawInst(progSplat, splatMesh, splatPtr, nsp, splatStride);
+
       gl.finish();
       return nb;
     }

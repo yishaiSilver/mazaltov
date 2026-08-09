@@ -16,11 +16,31 @@
 //! the layer on top — orbital layout, depth sorting so planets pass in front of
 //! and behind the sun, and a draggable camera.
 //!
+//! A system is not just its planets. Two more populations share the same
+//! borrowed-renderer discipline:
+//!
+//!   * an **asteroid belt** in the widest gap between two orbits, drawn by
+//!     `belt-core` — the very rocks the `asteroid` demo scatters, only lit from
+//!     the star at the centre instead of a sun off the edge of the frame;
+//!   * a few **comets** on eccentric orbits, drawn by `comet-core` — the same
+//!     Kepler solve and the same anti-sunward plumes the `comet` demo streams.
+//!
 //! Pipeline per frame (see [`render_system`]):
 //!   1. paint the parallax starfield for the current camera,
-//!   2. dot in each planet's orbit path,
-//!   3. render every body (sun + planets) to a small RGBA tile and alpha-blend
-//!      it into the scene, back-to-front, so the geometry reads as 3D.
+//!   2. dot in each planet's and each comet's orbit path,
+//!   3. plot the belt rocks on the FAR side of the ring,
+//!   4. render every body (sun + planets) to a small RGBA tile and alpha-blend
+//!      it into the scene, back-to-front, so the geometry reads as 3D,
+//!   5. plot the belt rocks on the NEAR side, over them,
+//!   6. stream each comet's head, additively, over everything.
+//!
+//! Steps 3 and 5 are a deliberate simplification of one depth sort into two.
+//! Rocks are hundreds of bodies where planets are a handful, so interleaving
+//! them into the body list would mean hundreds of draw calls on the GPU; two
+//! halves means two. What it costs is exactness where a planet crosses the belt
+//! — a rock on the near side is drawn over a planet that is nominally nearer
+//! still. Both renderers make the same simplification, in the same order, which
+//! is what keeps them comparable pixel for pixel.
 //!
 //! The heavy cost is per-body pixel work, and bodies are small, so the whole
 //! scene stays cheap enough to render live while the user drags — exactly the
@@ -52,6 +72,12 @@ pub use scene_core::Camera;
 // The compact star-tile renderer, shared with `comet`. Aliased to `SunKind`
 // because in a system this star is *the* sun.
 use sun_core::StarKind as SunKind;
+
+// THE asteroid renderer and THE comet renderer, shared verbatim with the
+// `asteroid` and `comet` demos. This crate supplies the framing — where the belt
+// sits, where the light comes from, how long the tails are — and nothing else.
+use belt_core::{Asteroid, Half, RockLight};
+use comet_core::Comet;
 
 // ===========================================================================
 // The star at the centre
@@ -223,6 +249,15 @@ pub struct System {
     pub sun_kind: usize,
     pub sun_radius: f32, // world units
     pub planets: Vec<Planet>,
+    /// The asteroid belt, in the widest gap the planets left. Rocks are
+    /// `belt-core`'s; only the annulus they sit in is this crate's decision.
+    pub rocks: Vec<Asteroid>,
+    /// Inner/outer radius of that annulus, world units — kept for the HUD and
+    /// so a caller can see where the belt was put.
+    pub belt_inner: f32,
+    pub belt_outer: f32,
+    /// The system's comets, on eccentric orbits that cut across the planets'.
+    pub comets: Vec<Comet>,
     // --- live view multipliers (1.0 = as generated) ---
     pub spacing: f32,      // orbit-radius scale (planet spacing)
     pub planet_size: f32,  // planet body-radius scale
@@ -243,6 +278,19 @@ pub struct System {
     // Eccentricity multiplier (scales every planet's generated `e`; 0 = force
     // perfect circles, 1 = as generated, higher = exaggerate the ellipses).
     pub ecc: f32,
+    // Fraction of the generated rocks actually drawn (0 = no belt, 1 = all of
+    // them). A live thinning rather than a regeneration: the rocks are scattered
+    // in no particular radial order, so a prefix is a uniform cull of the whole
+    // ring instead of a bite out of one rim.
+    pub belt_amount: f32,
+    // Rock body-radius scale. Defaults above 1 because a belt sized for the
+    // `asteroid` demo's close-up camera is sub-pixel dust at a whole system's
+    // fit zoom.
+    pub rock_size: f32,
+    // Comet tail-length multiplier (0 = coma and nucleus only, 1 = as
+    // generated). Both plumes scale together; below the minimum length they are
+    // skipped outright.
+    pub comet_tail: f32,
     // Thin each planet's shader past the terminator — see
     // `planet_core::F_NIGHT_LOD`.
     //
@@ -269,6 +317,9 @@ pub struct System {
     body_tile: RefCell<Tile>,
     // Reused draw-order scratch (avoids a per-frame Vec alloc in `draw_bodies`).
     order: RefCell<Vec<(f32, i32)>>,
+    // The same, for `belt-core`'s depth sort. Four passes a frame walk the belt,
+    // and none of them allocates.
+    rock_order: RefCell<Vec<(f32, u32)>>,
 }
 
 /// Memoized star tile. The star's convection cells + corona are the costliest
@@ -309,10 +360,26 @@ impl System {
 
         let auto = 4 + (rng.f() * 5.0) as usize; // 4..=8
         let count = if count_override > 0 { (count_override as usize).clamp(1, 16) } else { auto };
+        // Where the asteroid belt goes, decided BEFORE the planets are placed.
+        //
+        // The first version of this looked for the widest gap the planets
+        // happened to leave and dropped the rocks in it. That fails far more
+        // often than it looks like it should: consecutive orbits are only
+        // 58-96 units apart before the next world's own radius is subtracted, so
+        // a four-planet system usually has no gap a ring can sit in at all, and
+        // the belt kept falling back to a lap outside the whole system where
+        // half of it is off-frame. Reserving the gap up front and marching the
+        // outer worlds out past it gives every system a real belt between two
+        // real planets.
+        let belt_slot = if count >= 2 { 1 + (rng.f() * (count - 1) as f32) as usize % (count - 1) } else { 0 };
+        let belt_gap = rng.range(130.0, 210.0);
         let mut planets = Vec::with_capacity(count);
         // Orbits march outward from just past the corona with growing gaps.
         let mut orbit = sun_radius + 78.0;
         for i in 0..count {
+            if i == belt_slot {
+                orbit += belt_gap; // the reserved lane for the rubble
+            }
             // Which band is this slot? Inner slots skew hot/rocky, outer cold.
             let frac = i as f32 / (count as f32 - 1.0).max(1.0);
             let want_band: u8 = if frac < 0.34 {
@@ -359,16 +426,32 @@ impl System {
             orbit += radius + rng.range(58.0, 96.0) + i as f32 * 8.0;
         }
 
+        let (belt_inner, belt_outer) = belt_annulus(&planets, belt_slot, sun_radius);
+        // Enough rocks that the ring reads as a continuous dotted band at the
+        // system's fit zoom, scaled by how much annulus there is to fill.
+        let n_rocks = ((220.0 + (belt_outer - belt_inner) * 1.1) as usize).clamp(200, 560);
+        // Only 2.5% sprites, against `asteroid`'s 5.5%: at this framing a belt
+        // wants to read as dust with the odd resolvable rock in it, and the
+        // sprites are the ones that start looking like moons.
+        let rocks =
+            belt_core::scatter(&mut rng, seed ^ 0xB317, belt_inner, belt_outer, n_rocks, 0.025);
+        let comets = scatter_comets(&mut rng, seed, &planets, sun_radius);
+        let extent = framed_extent(&planets, belt_outer, sun_radius);
+
         System {
             seed, sun_kind, sun_radius, planets,
+            rocks, belt_inner, belt_outer, comets,
             spacing: 1.0, planet_size: 1.0, sun_size: 1.0, planet_pixel: 1.0, sun_pixel: 1.0,
             planet_detail: 160.0, sun_detail: 110.0, star_density: 0.5, star_parallax: 1.0,
-            orbit_width: 1.0, ecc: 1.0, night_lod: false,
+            orbit_width: 1.0, ecc: 1.0,
+            belt_amount: 1.0, rock_size: default_rock_size(extent), comet_tail: 1.0,
+            night_lod: false,
             bg_cache: Vec::new(), bg_key: None,
             neb: RefCell::new(BackdropCache::default()),
             sun_tile: RefCell::new(SunCache::default()),
             body_tile: RefCell::new(Tile::default()),
             order: RefCell::new(Vec::new()),
+            rock_order: RefCell::new(Vec::new()),
         }
     }
 
@@ -411,6 +494,16 @@ impl System {
         self.ecc = scale.clamp(0.0, 2.5);
     }
 
+    /// Live debris knobs: how much of the belt is drawn (`0..=1`), how big its
+    /// rocks read, and how far the comet tails stream. None of the three
+    /// regenerates anything — the same rocks and the same comets, rescaled — so
+    /// the sliders stay smooth and a system keeps its identity.
+    pub fn set_debris(&mut self, belt_amount: f32, rock_size: f32, comet_tail: f32) {
+        self.belt_amount = belt_amount.clamp(0.0, 1.0);
+        self.rock_size = rock_size.clamp(0.05, 6.0);
+        self.comet_tail = comet_tail.clamp(0.0, 3.0);
+    }
+
     /// Thin the planet shader past the terminator. `true` caps the octaves and
     /// skips the cloud deck on the night side; `false` (the default) shades it at
     /// full detail, which is what the native generators do and the picture to
@@ -427,8 +520,111 @@ impl System {
             // Aphelion (the far point) is a·(1 + e); frame against that.
             .map(|p| p.orbit * (1.0 + p.ecc(self.ecc)) * self.spacing + p.radius * self.planet_size)
             .unwrap_or(self.sun_radius * self.sun_size)
+            // A one-planet system's belt is outside its world, so it can be what
+            // decides the framing.
+            .max(self.belt_outer * self.spacing)
             + 40.0
     }
+}
+
+/// Default [`System::rock_size`] for a system of this extent.
+///
+/// `belt-core` scatters rocks of 0.55–1.7 world units and sprites of 3.2–6.6,
+/// sized for the `asteroid` demo's close-up camera. A fixed multiplier cannot
+/// work here, because a system's fit zoom varies about 2.6x with how many worlds
+/// it has: the constant that made a four-planet belt read as rubble put an
+/// eight-planet one entirely under `visit_rocks`' quarter-pixel cull, and the
+/// constant that saved the eight-planet belt made the four-planet sprites look
+/// like moons.
+///
+/// So scale with the system instead. Fit zoom goes as `1 / extent`, so a rock
+/// size proportional to `extent` lands every belt on the same handful of pixels
+/// whatever it is orbiting — dust at 1–3 px, sprites at 5–9 px across. 660 is
+/// the reference extent that reproduces the four-planet look this was tuned on.
+fn default_rock_size(extent: f32) -> f32 {
+    (extent / 660.0).clamp(0.7, 3.4)
+}
+
+/// The annulus reserved for the belt: the gap [`System::generate_n`] opened at
+/// `slot`, less the clearance the two worlds bounding it need.
+///
+/// Returns `(inner, outer)` in world units. A one-planet system has no gap to
+/// have reserved, so it gets a ring outside its single world instead.
+fn belt_annulus(planets: &[Planet], slot: usize, sun_radius: f32) -> (f32, f32) {
+    /// Clearance in world units between a bounding planet's disc and the rocks.
+    const MARGIN: f32 = 24.0;
+    if slot >= 1 && slot < planets.len() {
+        let (a, b) = (&planets[slot - 1], &planets[slot]);
+        let (inner, outer) = (a.orbit + a.radius + MARGIN, b.orbit - b.radius - MARGIN);
+        if outer - inner >= 40.0 {
+            return (inner, outer);
+        }
+    }
+    let inner = planets
+        .last()
+        .map(|p| p.orbit + p.radius + 60.0)
+        .unwrap_or(sun_radius + 140.0);
+    (inner, inner + 150.0)
+}
+
+/// The world-space half-span a camera should frame, before any view multiplier.
+/// [`System::extent`] is this with the live multipliers applied; generation needs
+/// the bare number to size its rocks, which is why it is a free function.
+fn framed_extent(planets: &[Planet], belt_outer: f32, sun_radius: f32) -> f32 {
+    planets
+        .last()
+        // Aphelion (the far point) is a·(1 + e); frame against that.
+        .map(|p| p.orbit * (1.0 + p.e) + p.radius)
+        .unwrap_or(sun_radius)
+        .max(belt_outer)
+        + 40.0
+}
+
+/// Roll this system's comets: 1–3 visitors on ellipses eccentric enough that
+/// they visibly accelerate through perihelion.
+///
+/// Two constraints make them work as *scene* comets rather than as the `comet`
+/// demo's subject. Aphelion is held at or inside the outermost planet's, so a
+/// comet stays in frame at the system's fit zoom instead of spending most of its
+/// period off the edge; and perihelion is pushed clear of the star's corona, so
+/// a head never swims inside the disc it is supposed to be streaming away from.
+///
+/// The period comes from the same mean-motion law the planets use, so a comet
+/// and a world at the same semi-major axis take the same time round.
+fn scatter_comets(rng: &mut Rng, seed: u32, planets: &[Planet], sun_radius: f32) -> Vec<Comet> {
+    let count = 1 + (rng.f() * 3.0) as usize; // 1..=3
+    // Frame against the outermost world's far point, as `System::extent` does.
+    let far = planets
+        .last()
+        .map(|p| p.orbit * (1.0 + p.e))
+        .unwrap_or(sun_radius * 4.0);
+    let peri_min = sun_radius * (1.6 + CORONA_REACH) + 18.0;
+
+    let mut comets = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut e = rng.range(0.58, 0.86);
+        // Size the ellipse by where it turns around, not by its semi-major axis:
+        // aphelion is the number that decides whether the comet is on screen.
+        let a = (far * rng.range(0.55, 1.0) / (1.0 + e)).max(peri_min * 1.6);
+        // Clearing the corona ROUNDS THE ORBIT OFF rather than pushing it
+        // outward. Growing `a` would have been the obvious fix and is the wrong
+        // one — it buys perihelion clearance by sending aphelion out of frame,
+        // and a comet nobody sees is worse than a slightly rounder one.
+        if a * (1.0 - e) < peri_min {
+            e = (1.0 - peri_min / a).max(0.15);
+        }
+        // The planets' law: mean motion 0.5·(140/a)^1.5 radians per unit time.
+        let period = TAU / (0.5 * (140.0f32 / a).powf(1.5));
+        let arg = rng.range(0.0, TAU);
+        let phase = rng.range(0.0, TAU);
+        let tilt = rng.range(0.75, 1.0);
+        let nucleus = rng.range(2.6, 4.6);
+        let tint = (rng.f() * comet_core::DUST_TINTS.len() as f32) as usize
+            % comet_core::DUST_TINTS.len();
+        let cseed = seed.wrapping_mul(2_246_822_519).wrapping_add(i as u32 * 92_821 + 7);
+        comets.push(Comet { a, e, arg, period, phase, tilt, nucleus, tint, seed: cseed });
+    }
+    comets
 }
 
 fn pick_kind(rng: &mut Rng, want_band: u8) -> usize {
@@ -572,24 +768,31 @@ fn seeded_sky_salt(seed: u32) -> i32 {
     (seed as i32).wrapping_mul(977)
 }
 
-/// Dot in a planet's orbit path as a faint dashed ellipse around the sun.
-fn paint_orbit(out: &mut [u8], w: u32, h: u32, cam: &Camera, p: &Planet, spacing: f32, ecc: f32, width: f32) {
-    let steps = 220;
+/// Samples along a dashed orbit path. Planets get 220; a comet's ellipse is far
+/// longer and needs more to keep the dash pitch comparable.
+const ORBIT_STEPS: u32 = 220;
+const COMET_ORBIT_STEPS: u32 = 260;
+
+/// Dot in one orbit as a faint dashed ellipse around the sun.
+///
+/// `point` maps an eccentric anomaly to a world position: sampling uniformly in
+/// E draws the *geometry* of the orbit, where sampling in time would bunch the
+/// dashes where the body dawdles. Planets and comets differ only in that
+/// closure, which is why they share this loop and — through
+/// [`gl::gl_orbit_points`] — the GPU's vertex list too.
+fn paint_orbit<P>(out: &mut [u8], w: u32, h: u32, cam: &Camera, steps: u32, width: f32, point: P)
+where
+    P: Fn(f32) -> (f32, f32),
+{
     // Filled square stamp of half-extent `r`; width == 1 gives r == 0, i.e. the
     // original single-pixel dot (pixel-identical to the default look).
     let r = (((width - 1.0) * 0.5).round()) as i32;
-    // Sample the ellipse by eccentric anomaly so the dashed path traces the exact
-    // curve the planet travels (uniform in E draws the geometry, not the motion).
-    let e = p.ecc(ecc);
     for k in 0..steps {
         // Dashed: skip every few samples.
         if (k / 3) % 2 == 0 {
             continue;
         }
-        let ea = TAU * k as f32 / steps as f32;
-        let (x1, y1) = p.plane_point(ea, e);
-        let wx = x1 * spacing;
-        let wy = y1 * ORBIT_FLATTEN * p.tilt * spacing;
+        let (wx, wy) = point(TAU * k as f32 / steps as f32);
         let (sx, sy) = to_screen(wx, wy, cam, w, h);
         let (px, py) = (sx as i32, sy as i32);
         for dy in -r..=r {
@@ -608,6 +811,24 @@ fn paint_orbit(out: &mut [u8], w: u32, h: u32, cam: &Camera, p: &Planet, spacing
     }
 }
 
+/// World point at eccentric anomaly `ea` on planet `p`'s orbit, view multipliers
+/// applied. One definition, shared by the painter and the GPU's vertex list.
+#[inline]
+fn planet_path_point(p: &Planet, spacing: f32, ecc: f32, ea: f32) -> (f32, f32) {
+    let (x1, y1) = p.plane_point(ea, p.ecc(ecc));
+    (x1 * spacing, y1 * ORBIT_FLATTEN * p.tilt * spacing)
+}
+
+/// The same for a comet. Its ellipse comes straight from `comet-core` — the
+/// eccentricity knob is deliberately not applied, because a comet's elongation
+/// is the whole point of it and flattening the orbits should not make the
+/// visitors into planets.
+#[inline]
+fn comet_path_point(c: &Comet, spacing: f32, ea: f32) -> (f32, f32) {
+    let (x1, y1) = c.path_point(ea);
+    (x1 * spacing, y1 * spacing)
+}
+
 /// Render the whole system into `out` (RGBA, `w*h*4` bytes). Three separate
 /// clocks drive the animation so the web UI can pace them independently:
 /// `t_orbit` advances the orbital positions, `t_spin` the planets' axial spin +
@@ -621,7 +842,7 @@ fn paint_orbit(out: &mut [u8], w: u32, h: u32, cam: &Camera, p: &Planet, spacing
 pub fn render_system(sys: &System, w: u32, h: u32, cam: &Camera, bgx: f32, bgy: f32, t_orbit: f32, t_spin: f32, t_sun: f32, out: &mut [u8]) {
     assert!(out.len() >= (w * h * 4) as usize);
     draw_bg_orbits(sys, w, h, cam, bgx, bgy, out);
-    draw_bodies(sys, w, h, cam, t_orbit, t_spin, t_sun, out);
+    draw_foreground(sys, w, h, cam, t_orbit, t_spin, t_sun, out);
 }
 
 /// Cache key for the background + orbit layer: it's fully determined by the
@@ -652,7 +873,7 @@ pub fn render_system_cached(sys: &mut System, w: u32, h: u32, cam: &Camera, bgx:
         sys.bg_cache.extend_from_slice(&out[..len]);
         sys.bg_key = Some(key);
     }
-    draw_bodies(sys, w, h, cam, t_orbit, t_spin, t_sun, out);
+    draw_foreground(sys, w, h, cam, t_orbit, t_spin, t_sun, out);
 }
 
 /// World position of planet `i` at time `t` — the same query `planet_pos` makes
@@ -668,12 +889,76 @@ pub fn planet_pos_of(sys: &System, i: usize, t: f32) -> (f32, f32) {
 fn draw_bg_orbits(sys: &System, w: u32, h: u32, cam: &Camera, bgx: f32, bgy: f32, out: &mut [u8]) {
     paint_background(out, w, h, cam, sys.seed, sys.star_density, sys.star_parallax, bgx, bgy, &sys.neb);
     for p in &sys.planets {
-        paint_orbit(out, w, h, cam, p, sys.spacing, sys.ecc, sys.orbit_width);
+        paint_orbit(out, w, h, cam, ORBIT_STEPS, sys.orbit_width, |ea| {
+            planet_path_point(p, sys.spacing, sys.ecc, ea)
+        });
+    }
+    // Comet paths after the planets', so a visitor's ellipse reads as crossing
+    // them rather than being crossed.
+    for c in &sys.comets {
+        paint_orbit(out, w, h, cam, COMET_ORBIT_STEPS, sys.orbit_width, |ea| {
+            comet_path_point(c, sys.spacing, ea)
+        });
     }
 }
 
-/// Draw the sun + planets over whatever is already in `out`, depth-sorted.
+/// The light every rock in the belt is shaded by: the star at the world origin,
+/// wherever the camera has put it on screen. `belt-core` turns that into a
+/// per-rock direction with the same sunward-plus-viewer-bias basis the planets
+/// are lit from.
+fn belt_light(w: u32, h: u32, cam: &Camera) -> RockLight {
+    let (sx, sy) = to_screen(0.0, 0.0, cam, w, h);
+    RockLight::At(sx, sy)
+}
+
+/// Plot one half of the belt: its dust, then its lit sprites.
+///
+/// Two passes rather than one interleaved sort, and the GPU path issues exactly
+/// these two draws in exactly this order — see the note at the top of this file
+/// about what that trade buys and costs.
+fn draw_belt(sys: &System, w: u32, h: u32, cam: &Camera, t: f32, half: Half, out: &mut [u8]) {
+    if sys.rocks.is_empty() || sys.belt_amount <= 0.0 {
+        return;
+    }
+    let light = belt_light(w, h, cam);
+    let mut order = sys.rock_order.borrow_mut();
+    for only in [Some(false), Some(true)] {
+        belt_core::paint_rocks(
+            out, &sys.rocks, &mut order, w, h, cam, t, sys.spacing, sys.rock_size,
+            sys.belt_amount, light, half, only,
+        );
+    }
+}
+
+/// Stream every comet's head over the finished scene, additively. Last, because
+/// a tail is a glow: it lights whatever it crosses rather than occluding it, and
+/// it points away from the star anyway, so it rarely crosses much.
+fn draw_comets(sys: &System, w: u32, h: u32, cam: &Camera, t: f32, out: &mut [u8]) {
+    let (starx, stary) = to_screen(0.0, 0.0, cam, w, h);
+    for c in &sys.comets {
+        comet_core::draw_comet(out, w, h, cam, c, sys.spacing, starx, stary, t, sys.comet_tail);
+    }
+}
+
+/// Everything in front of the backdrop, in paint order: the far half of the
+/// belt, the sun and planets depth-sorted, the near half of the belt, then the
+/// comets. Only the middle of those four depends on the spin and boil clocks.
 #[allow(clippy::too_many_arguments)]
+fn draw_foreground(
+    sys: &System,
+    w: u32,
+    h: u32,
+    cam: &Camera,
+    t_orbit: f32,
+    t_spin: f32,
+    t_sun: f32,
+    out: &mut [u8],
+) {
+    draw_belt(sys, w, h, cam, t_orbit, Half::Far, out);
+    draw_bodies(sys, w, h, cam, t_orbit, t_spin, t_sun, out);
+    draw_belt(sys, w, h, cam, t_orbit, Half::Near, out);
+    draw_comets(sys, w, h, cam, t_orbit, out);
+}
 
 /// Draw the sun + planets over whatever is already in `out`, depth-sorted.
 #[allow(clippy::too_many_arguments)]
@@ -830,8 +1115,9 @@ pub fn planet_nearest_center(sys: &System, w: u32, h: u32, cam: &Camera, t: f32)
 mod gl;
 #[cfg(any(target_arch = "wasm32", test))]
 pub use gl::{
-    gl_backdrop, gl_bodies, gl_orbit_points, gl_star_points, sky_salt, GL_BODY_HEADER,
-    GL_BODY_STRIDE, GL_KIND_PLANET, GL_KIND_STAR, GL_MAX_BODIES,
+    gl_backdrop, gl_belt_rocks, gl_belt_specks, gl_bodies, gl_comet_splats, gl_orbit_points,
+    gl_star_points, sky_salt, GL_BODY_HEADER, GL_BODY_STRIDE, GL_KIND_PLANET, GL_KIND_STAR,
+    GL_MAX_BODIES, GL_MAX_ROCKS, GL_ORBIT_CAP, GL_SPLAT_CAP,
 };
 
 // Browser (wasm) C-ABI glue — excluded from native builds. See wasm.rs.
@@ -866,5 +1152,69 @@ mod tests {
         for band in 0..=2u8 {
             assert!(ROSTER.iter().any(|a| a.band == band), "orbital band {band} is empty");
         }
+    }
+
+    /// The belt has to land in a gap, not on top of a world. A rock sharing an
+    /// orbit with a planet is not a near miss — the two cross every lap, and the
+    /// belt reads as a smear through the planet rather than as a ring.
+    #[test]
+    fn the_belt_clears_the_worlds_that_bound_it() {
+        for seed in 0..40u32 {
+            let sys = System::generate(seed);
+            assert!(sys.belt_outer > sys.belt_inner, "seed {seed}: inverted annulus");
+            assert!(!sys.rocks.is_empty(), "seed {seed}: no belt at all");
+            for p in &sys.planets {
+                // A planet is clear if its disc misses the annulus entirely.
+                let (lo, hi) = (p.orbit - p.radius, p.orbit + p.radius);
+                assert!(
+                    hi <= sys.belt_inner || lo >= sys.belt_outer,
+                    "seed {seed}: {} at {}±{} overlaps the belt {}..{}",
+                    planet_kind_name(p.kind), p.orbit, p.radius, sys.belt_inner, sys.belt_outer
+                );
+            }
+        }
+    }
+
+    /// A comet must clear the star at perihelion and stay roughly in frame at
+    /// aphelion — the two failure modes are a head swimming inside the disc it
+    /// streams away from, and a comet nobody ever sees.
+    #[test]
+    fn comets_clear_the_star_and_stay_in_frame() {
+        for seed in 0..40u32 {
+            let sys = System::generate(seed);
+            assert!(!sys.comets.is_empty(), "seed {seed}: no comets");
+            assert!(sys.comets.len() <= 3, "seed {seed}: {} comets", sys.comets.len());
+            let corona = sys.sun_radius * (1.0 + CORONA_REACH);
+            for c in &sys.comets {
+                assert!(
+                    c.perihelion() > corona,
+                    "seed {seed}: perihelion {} inside the corona {corona}",
+                    c.perihelion()
+                );
+                // "Roughly in frame": a tightly-packed system can push one out
+                // a little, because clearing the corona wins over framing.
+                assert!(
+                    c.aphelion() <= sys.extent() * 1.3,
+                    "seed {seed}: aphelion {} well past the framed extent {}",
+                    c.aphelion(), sys.extent()
+                );
+                assert!(c.period.is_finite() && c.period > 0.0);
+            }
+        }
+    }
+
+    /// The debris knobs are live overrides, so they must clamp rather than let a
+    /// slider index past the end of the belt or invert a tail.
+    #[test]
+    fn the_debris_knobs_clamp() {
+        let mut sys = System::generate(7);
+        sys.set_debris(9.0, 100.0, -3.0);
+        assert_eq!(sys.belt_amount, 1.0);
+        assert_eq!(sys.rock_size, 6.0);
+        assert_eq!(sys.comet_tail, 0.0);
+        sys.set_debris(-1.0, 0.0, 9.0);
+        assert_eq!(sys.belt_amount, 0.0);
+        assert!(sys.rock_size > 0.0);
+        assert_eq!(sys.comet_tail, 3.0);
     }
 }

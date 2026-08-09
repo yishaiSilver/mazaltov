@@ -61,6 +61,40 @@ pub extern "C" fn system_set_eccentricity(sys: *mut System, scale: f32) {
     sys.set_eccentricity(scale);
 }
 
+/// Set the live debris knobs: the fraction of the belt drawn (0..=1), the rock
+/// body-radius scale, and the comet tail-length multiplier. Like the other
+/// setters these rescale rather than regenerate, so the sliders are smooth and
+/// the system keeps its rocks and its comets.
+#[no_mangle]
+pub extern "C" fn system_set_debris(sys: *mut System, belt_amount: f32, rock_size: f32, comet_tail: f32) {
+    let sys = unsafe { &mut *sys };
+    sys.set_debris(belt_amount, rock_size, comet_tail);
+}
+
+/// Number of rocks generated for the belt (before the live thinning).
+#[no_mangle]
+pub extern "C" fn belt_rock_count(sys: *const System) -> u32 {
+    let sys = unsafe { &*sys };
+    sys.rocks.len() as u32
+}
+
+/// Number of comets in the system.
+#[no_mangle]
+pub extern "C" fn system_comet_count(sys: *const System) -> u32 {
+    let sys = unsafe { &*sys };
+    sys.comets.len() as u32
+}
+
+/// The belt's current rock scale. Read straight after building a system this is
+/// the seed-derived default, which is what a UI needs to centre its slider on:
+/// the scale is derived from the system's extent (see `default_rock_size`), so
+/// there is no constant to hardcode.
+#[no_mangle]
+pub extern "C" fn belt_rock_size(sys: *const System) -> f32 {
+    let sys = unsafe { &*sys };
+    sys.rock_size
+}
+
 /// Render the system into the RGBA buffer at `buf` (must be >= w*h*4 bytes) with
 /// one clock for everything. Kept for simple callers (e.g. the menu thumbnail).
 #[no_mangle]
@@ -192,6 +226,9 @@ const GL_SRC: &[&str] = &[
     background_core::GL_SHADER,      // 2 — the backdrop
     sun_core::GL_SHADER,             // 3 — the star
     planet_core::GL_SHADER,          // 4 — a planet, in its tile framing
+    belt_core::GL_SPECK_SHADER,      // 5 — a belt speck
+    belt_core::GL_ROCK_SHADER,       // 6 — a belt rock, lit
+    comet_core::GL_SHADER,           // 7 — one additive disc of a comet's head
 ];
 
 /// Number of entries [`gl_src_ptr`] addresses.
@@ -299,6 +336,104 @@ pub extern "C" fn gl_bodies(
     let dst = unsafe { slice::from_raw_parts_mut(out, crate::GL_MAX_BODIES * crate::GL_BODY_STRIDE) };
     let cam = Camera { x: cam_x, y: cam_y, zoom };
     crate::gl_bodies(sys, w, h, &cam, t_orbit, t_spin, t_sun, dst) as u32
+}
+
+// --- the debris passes ------------------------------------------------------
+//
+// Rocks and comet discs are neither fullscreen passes nor a handful of quads:
+// hundreds of small bodies. They cross the ABI as INSTANCE records — one per
+// body, packed by the same `belt-core`/`comet-core` walks the CPU plots from —
+// so a whole belt is four draw calls and a whole comet system is one.
+
+/// Points of capacity a caller's orbit-dot buffer needs: every planet's dashed
+/// path plus every comet's.
+#[no_mangle]
+pub extern "C" fn gl_orbit_cap() -> u32 {
+    crate::GL_ORBIT_CAP as u32
+}
+
+/// Floats per belt-speck instance: `(x0, y0, edge, r, g, b)`.
+#[no_mangle]
+pub extern "C" fn gl_speck_stride() -> u32 {
+    belt_core::GL_SPECK_STRIDE as u32
+}
+
+/// Floats per lit-rock instance: four vec4s — see `belt_core`'s `rock.glsl`.
+#[no_mangle]
+pub extern "C" fn gl_rock_stride() -> u32 {
+    belt_core::GL_ROCK_STRIDE as u32
+}
+
+/// Instances of capacity each belt buffer needs. Both are sized for the whole
+/// belt: how many of a seed's rocks are big is a property of the seed.
+#[no_mangle]
+pub extern "C" fn gl_max_rocks() -> u32 {
+    crate::GL_MAX_ROCKS as u32
+}
+
+/// Floats per comet-disc instance: `(cx, cy, rad, r, g, b)`.
+#[no_mangle]
+pub extern "C" fn gl_splat_stride() -> u32 {
+    comet_core::GL_SPLAT_STRIDE as u32
+}
+
+/// Discs of capacity the comet buffer needs, for every comet at full tail.
+#[no_mangle]
+pub extern "C" fn gl_splat_cap() -> u32 {
+    crate::GL_SPLAT_CAP as u32
+}
+
+/// Write one half of the belt's dust into `out` as speck instances; returns how
+/// many. `near` picks the side of the ring: 0 = the far half, drawn BEFORE the
+/// bodies, non-zero = the near half, drawn after them.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn gl_belt_specks(
+    sys: *const System, out: *mut f32, cap: u32,
+    w: u32, h: u32, cam_x: f32, cam_y: f32, zoom: f32, t: f32, near: u32,
+) -> u32 {
+    let sys = unsafe { &*sys };
+    let dst = unsafe { slice::from_raw_parts_mut(out, cap as usize * belt_core::GL_SPECK_STRIDE) };
+    let cam = Camera { x: cam_x, y: cam_y, zoom };
+    crate::gl_belt_specks(sys, w, h, &cam, t, half(near), dst) as u32
+}
+
+/// The same for the rocks big enough to be lit sprites. Drawn after that half's
+/// specks, which is the order the CPU plots them in.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn gl_belt_rocks(
+    sys: *const System, out: *mut f32, cap: u32,
+    w: u32, h: u32, cam_x: f32, cam_y: f32, zoom: f32, t: f32, near: u32,
+) -> u32 {
+    let sys = unsafe { &*sys };
+    let dst = unsafe { slice::from_raw_parts_mut(out, cap as usize * belt_core::GL_ROCK_STRIDE) };
+    let cam = Camera { x: cam_x, y: cam_y, zoom };
+    crate::gl_belt_rocks(sys, w, h, &cam, t, half(near), dst) as u32
+}
+
+/// Write every comet's head into `out` as additive-disc instances; returns how
+/// many. One buffer for the whole system, in paint order.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn gl_comet_splats(
+    sys: *const System, out: *mut f32, cap: u32,
+    w: u32, h: u32, cam_x: f32, cam_y: f32, zoom: f32, t: f32,
+) -> u32 {
+    let sys = unsafe { &*sys };
+    let dst = unsafe { slice::from_raw_parts_mut(out, cap as usize * comet_core::GL_SPLAT_STRIDE) };
+    let cam = Camera { x: cam_x, y: cam_y, zoom };
+    crate::gl_comet_splats(sys, w, h, &cam, t, dst) as u32
+}
+
+/// The C ABI has no enums; 0 is the far half of the ring and anything else the
+/// near one.
+fn half(near: u32) -> belt_core::Half {
+    if near != 0 {
+        belt_core::Half::Near
+    } else {
+        belt_core::Half::Far
+    }
 }
 
 /// The dashed orbit-path dot size in px, so the GPU point sprite matches the

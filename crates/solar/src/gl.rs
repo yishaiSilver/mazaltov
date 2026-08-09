@@ -42,6 +42,23 @@ pub const GL_KIND_PLANET: f32 = 1.0;
 /// [`System::generate_n`].
 pub const GL_MAX_BODIES: usize = 17;
 
+/// Most orbit dots a vertex buffer must hold: every sample of every path, before
+/// the dash pattern throws two thirds of them away. Over-estimating by the dash
+/// is deliberate — the exact count depends on where the last dash group falls,
+/// and a cap is not the place to rederive that.
+pub const GL_ORBIT_CAP: usize = 16 * ORBIT_STEPS as usize + GL_MAX_COMETS * COMET_ORBIT_STEPS as usize;
+
+/// Comets a system can have — [`scatter_comets`]'s `1..=3`.
+pub const GL_MAX_COMETS: usize = 3;
+
+/// Rocks a belt can have — [`System::generate_n`]'s hard clamp. Both instance
+/// buffers are sized for it, because "how many of these hundreds are big" is a
+/// property of a seed rather than a bound.
+pub const GL_MAX_ROCKS: usize = 720;
+
+/// Most additive discs one frame of comets can produce.
+pub const GL_SPLAT_CAP: usize = GL_MAX_COMETS * comet_core::MAX_SPLATS_PER_COMET;
+
 /// The star-grid salt for this system.
 ///
 /// Mixed into the hash's third axis rather than added to the cell coordinates:
@@ -100,31 +117,92 @@ pub fn gl_star_points(sys: &System, w: u32, h: u32, cam: &Camera, bgx: f32, bgy:
 /// of `orbit_width` px lands on the same pixels. Same `(x, y, r, g, b)` layout as
 /// [`gl_star_points`], so one vertex buffer and one program serve both.
 pub fn gl_orbit_points(sys: &System, w: u32, h: u32, cam: &Camera, out: &mut [f32]) -> usize {
-    // `paint_orbit`'s faint additive blue-grey.
-    const DOT: [f32; 3] = [26.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0];
-    let steps = 220;
-    let stride = background_core::GL_POINT_STRIDE;
     let mut n = 0;
     for p in &sys.planets {
-        let e = p.ecc(sys.ecc);
-        for k in 0..steps {
-            if (k / 3) % 2 == 0 {
-                continue; // dashed: skip every few samples
-            }
-            if (n + 1) * stride > out.len() {
-                return n;
-            }
-            let ea = TAU * k as f32 / steps as f32;
-            let (x1, y1) = p.plane_point(ea, e);
-            let wx = x1 * sys.spacing;
-            let wy = y1 * ORBIT_FLATTEN * p.tilt * sys.spacing;
-            let (sx, sy) = to_screen(wx, wy, cam, w, h);
-            // `sx as i32` in the Rust, then the stamp is centred on that pixel.
-            out[n * stride] = (sx as i32) as f32 + 0.5;
-            out[n * stride + 1] = (sy as i32) as f32 + 0.5;
-            out[n * stride + 2..n * stride + 5].copy_from_slice(&DOT);
-            n += 1;
+        dash_path(w, h, cam, ORBIT_STEPS, out, &mut n, |ea| {
+            planet_path_point(p, sys.spacing, sys.ecc, ea)
+        });
+    }
+    // Comets after the planets, matching `draw_bg_orbits`. Order only shows
+    // where two dots land on one pixel, but the additive ceiling there is not
+    // commutative with the GPU's saturating blend, so keep it.
+    for c in &sys.comets {
+        dash_path(w, h, cam, COMET_ORBIT_STEPS, out, &mut n, |ea| {
+            comet_path_point(c, sys.spacing, ea)
+        });
+    }
+    n
+}
+
+/// One dashed path's worth of dots, appended at `*n`. `paint_orbit`'s loop with
+/// vertices in place of pixels — same dash pattern, same sampling, same pixel.
+fn dash_path<P>(w: u32, h: u32, cam: &Camera, steps: u32, out: &mut [f32], n: &mut usize, point: P)
+where
+    P: Fn(f32) -> (f32, f32),
+{
+    // `paint_orbit`'s faint additive blue-grey.
+    const DOT: [f32; 3] = [26.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0];
+    let stride = background_core::GL_POINT_STRIDE;
+    for k in 0..steps {
+        if (k / 3) % 2 == 0 {
+            continue; // dashed: skip every few samples
         }
+        if (*n + 1) * stride > out.len() {
+            return;
+        }
+        let (wx, wy) = point(TAU * k as f32 / steps as f32);
+        let (sx, sy) = to_screen(wx, wy, cam, w, h);
+        // `sx as i32` in the Rust, then the stamp is centred on that pixel.
+        out[*n * stride] = (sx as i32) as f32 + 0.5;
+        out[*n * stride + 1] = (sy as i32) as f32 + 0.5;
+        out[*n * stride + 2..*n * stride + 5].copy_from_slice(&DOT);
+        *n += 1;
+    }
+}
+
+/// Pack one half of the belt's dust into `out` as speck instances; returns how
+/// many. The CPU's [`draw_belt`] walks the identical list in the identical
+/// order — this is the same `belt-core` traversal, emitting records.
+#[allow(clippy::too_many_arguments)]
+pub fn gl_belt_specks(
+    sys: &System, w: u32, h: u32, cam: &Camera, t: f32, half: Half, out: &mut [f32],
+) -> usize {
+    if sys.rocks.is_empty() || sys.belt_amount <= 0.0 {
+        return 0;
+    }
+    let mut order = sys.rock_order.borrow_mut();
+    belt_core::gl_speck_instances(
+        &sys.rocks, &mut order, w, h, cam, t, sys.spacing, sys.rock_size, sys.belt_amount,
+        belt_light(w, h, cam), half, out,
+    )
+}
+
+/// The same for the handful of rocks big enough to be lit sprites.
+#[allow(clippy::too_many_arguments)]
+pub fn gl_belt_rocks(
+    sys: &System, w: u32, h: u32, cam: &Camera, t: f32, half: Half, out: &mut [f32],
+) -> usize {
+    if sys.rocks.is_empty() || sys.belt_amount <= 0.0 {
+        return 0;
+    }
+    let mut order = sys.rock_order.borrow_mut();
+    belt_core::gl_rock_instances(
+        &sys.rocks, &mut order, w, h, cam, t, sys.spacing, sys.rock_size, sys.belt_amount,
+        belt_light(w, h, cam), half, out,
+    )
+}
+
+/// Pack every comet's head into `out` as additive-disc instances; returns how
+/// many. One buffer for the whole system, in the order [`draw_comets`] splats
+/// them, so overlapping heads saturate the same way.
+pub fn gl_comet_splats(sys: &System, w: u32, h: u32, cam: &Camera, t: f32, out: &mut [f32]) -> usize {
+    let (starx, stary) = to_screen(0.0, 0.0, cam, w, h);
+    let stride = comet_core::GL_SPLAT_STRIDE;
+    let mut n = 0;
+    for c in &sys.comets {
+        n += comet_core::gl_splat_instances(
+            w, h, cam, c, sys.spacing, starx, stary, t, sys.comet_tail, &mut out[n * stride..],
+        );
     }
     n
 }
@@ -293,34 +371,101 @@ mod tests {
         assert!(gl_bodies(&sys, 400, 300, &Camera::centered(), 0.0, 0.0, 0.0, &mut small) <= 3);
     }
 
+    /// Dashes kept out of `steps` samples by the `(k / 3) % 2` pattern. Counted
+    /// rather than halved: neither 220 nor 260 is a whole number of dash
+    /// periods, so the last group is a stub and "half" is off by one.
+    fn dashes(steps: u32) -> usize {
+        (0..steps).filter(|k| (k / 3) % 2 != 0).count()
+    }
+
     /// The orbit dots have to be the ones `paint_orbit` stamps — same dash
-    /// pattern, same ellipse, same pixel.
+    /// pattern, same ellipse, same pixel — for the comets as well as the
+    /// planets, and with the comets after them.
     #[test]
     fn orbit_points_match_the_painted_path() {
         let sys = System::generate(21);
         let (w, h) = (300u32, 180u32);
         let cam = Camera { x: 12.0, y: -4.0, zoom: 0.8 };
         let st = background_core::GL_POINT_STRIDE;
-        let mut pts = vec![0.0; 16 * 220 * st];
+        let mut pts = vec![0.0; GL_ORBIT_CAP * st];
         let n = gl_orbit_points(&sys, w, h, &cam, &mut pts);
-        // 220 samples through the `(k / 3) % 2` dash. Counted rather than
-        // halved: 220 is not a whole number of dash periods, so the last group
-        // is a stub and "half" is 109, not 110.
-        let per = (0..220u32).filter(|k| (k / 3) % 2 != 0).count();
-        assert_eq!(n, sys.planets.len() * per);
+        assert!(!sys.comets.is_empty(), "seed 21 must have comets to check");
+        assert_eq!(
+            n,
+            sys.planets.len() * dashes(ORBIT_STEPS) + sys.comets.len() * dashes(COMET_ORBIT_STEPS)
+        );
+        assert!(n <= GL_ORBIT_CAP, "{n} dots past the cap");
 
-        let p = &sys.planets[0];
-        let e = p.ecc(sys.ecc);
-        let mut k = 0;
-        for step in 0..220u32 {
-            if (step / 3) % 2 == 0 {
-                continue;
+        // The first planet's path, then the first comet's, at their offsets.
+        let check = |base: usize, steps: u32, point: &dyn Fn(f32) -> (f32, f32)| {
+            let mut k = base;
+            for step in 0..steps {
+                if (step / 3) % 2 == 0 {
+                    continue;
+                }
+                let (wx, wy) = point(TAU * step as f32 / steps as f32);
+                let (sx, sy) = to_screen(wx, wy, &cam, w, h);
+                assert_eq!(pts[k * st], (sx as i32) as f32 + 0.5, "dot {k} x");
+                assert_eq!(pts[k * st + 1], (sy as i32) as f32 + 0.5, "dot {k} y");
+                k += 1;
             }
-            let (x1, y1) = p.plane_point(TAU * step as f32 / 220.0, e);
-            let (sx, sy) = to_screen(x1 * sys.spacing, y1 * ORBIT_FLATTEN * p.tilt * sys.spacing, &cam, w, h);
-            assert_eq!(pts[k * st], (sx as i32) as f32 + 0.5, "dot {k} x");
-            assert_eq!(pts[k * st + 1], (sy as i32) as f32 + 0.5, "dot {k} y");
-            k += 1;
+        };
+        let p = &sys.planets[0];
+        check(0, ORBIT_STEPS, &|ea| planet_path_point(p, sys.spacing, sys.ecc, ea));
+        let c = &sys.comets[0];
+        let base = sys.planets.len() * dashes(ORBIT_STEPS);
+        check(base, COMET_ORBIT_STEPS, &|ea| comet_path_point(c, sys.spacing, ea));
+    }
+
+    /// The four belt passes and the splat list the GPU is handed have to be the
+    /// ones the CPU paints, in the same order — that is the only thing standing
+    /// between the two renderers and a differently-populated system.
+    #[test]
+    fn the_debris_draw_lists_are_the_cpu_walk() {
+        let sys = System::generate(7);
+        let (w, h) = (600u32, 400u32);
+        // Zoomed out far enough that the whole belt is in frame — at 1:1 the
+        // annulus sits entirely outside a viewport this size.
+        let cam = Camera { x: 0.0, y: 0.0, zoom: 400.0 / sys.extent() };
+        assert!(!sys.rocks.is_empty(), "seed 7 must have a belt");
+
+        let mut specks = vec![0.0; GL_MAX_ROCKS * belt_core::GL_SPECK_STRIDE];
+        let mut sprites = vec![0.0; GL_MAX_ROCKS * belt_core::GL_ROCK_STRIDE];
+        let mut splats = vec![0.0; GL_SPLAT_CAP * comet_core::GL_SPLAT_STRIDE];
+
+        let mut total = 0;
+        for half in [Half::Far, Half::Near] {
+            let ns = gl_belt_specks(&sys, w, h, &cam, 0.4, half, &mut specks);
+            let nr = gl_belt_rocks(&sys, w, h, &cam, 0.4, half, &mut sprites);
+            // Every packed record has to be usable, not just counted.
+            assert!(specks[..ns * belt_core::GL_SPECK_STRIDE].iter().all(|v| v.is_finite()));
+            assert!(sprites[..nr * belt_core::GL_ROCK_STRIDE].iter().all(|v| v.is_finite()));
+            total += ns + nr;
+        }
+        // The same walk, unsplit, must yield the same population.
+        let mut order = Vec::new();
+        let mut cpu = 0;
+        belt_core::visit_rocks(
+            &sys.rocks, &mut order, w, h, &cam, 0.4, sys.spacing, sys.rock_size,
+            sys.belt_amount, belt_light(w, h, &cam), Half::All, None, |_| cpu += 1,
+        );
+        assert_eq!(total, cpu, "the GPU's four passes lost or duplicated rocks");
+        assert!(cpu > 20, "only {cpu} rocks on screen — the belt is not being drawn");
+
+        let nsp = gl_comet_splats(&sys, w, h, &cam, 0.4, &mut splats);
+        assert!(nsp >= 2 * sys.comets.len(), "every comet has at least a coma and a nucleus");
+        assert!(nsp <= GL_SPLAT_CAP, "{nsp} discs past the cap");
+        assert!(splats[..nsp * comet_core::GL_SPLAT_STRIDE].iter().all(|v| v.is_finite()));
+    }
+
+    /// The caps are what the JS sizes its buffers from, so they have to bound
+    /// the biggest system this crate can generate — not the typical one.
+    #[test]
+    fn the_caps_bound_the_largest_system() {
+        for seed in [0u32, 1, 7, 21, 42, 0xdead_beef] {
+            let sys = System::generate_n(seed, 16);
+            assert!(sys.rocks.len() <= GL_MAX_ROCKS, "seed {seed}: {} rocks", sys.rocks.len());
+            assert!(sys.comets.len() <= GL_MAX_COMETS, "seed {seed}: {} comets", sys.comets.len());
         }
     }
 

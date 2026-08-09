@@ -13,6 +13,7 @@ name = "asteroid"
 version = "0.1.0"
 dependencies = [
  "background-core",
+ "belt-core",
  "dither-core",
  "image",
  "noise-core",
@@ -33,6 +34,15 @@ version = "0.1.0"
 dependencies = [
  "dither-core",
  "noise-core",
+]
+
+[[package]]
+name = "belt-core"
+version = "0.1.0"
+dependencies = [
+ "dither-core",
+ "noise-core",
+ "scene-core",
 ]
 
 [[package]]
@@ -88,6 +98,7 @@ name = "comet"
 version = "0.1.0"
 dependencies = [
  "background-core",
+ "comet-core",
  "dither-core",
  "image",
  "noise-core",
@@ -95,6 +106,15 @@ dependencies = [
  "scene-core",
  "sun-core",
  "wasm-abi",
+]
+
+[[package]]
+name = "comet-core"
+version = "0.1.0"
+dependencies = [
+ "dither-core",
+ "noise-core",
+ "scene-core",
 ]
 
 [[package]]
@@ -396,6 +416,8 @@ name = "solar"
 version = "0.1.0"
 dependencies = [
  "background-core",
+ "belt-core",
+ "comet-core",
  "dither-core",
  "noise-core",
  "planet-core",

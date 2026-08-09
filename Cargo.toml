@@ -10,6 +10,10 @@
 #   crates/background-core — the deep-space backdrop: ground, nebula, parallax stars
 #   crates/planet-core — THE planet renderer, in both framings: a hero square frame
 #                        (`planet`) and a scene sprite tile (`solar`, `moon`)
+#   crates/belt-core   — THE asteroid renderer: the annulus scatter plus the speck
+#                        and lit-sprite plotters (`asteroid`, `solar`)
+#   crates/comet-core  — THE comet: a Keplerian orbit and the additive-disc head
+#                        (`comet`, `solar`)
 #   crates/sun-core    — compact star renderer (shared by solar + comet)
 #   crates/wasm-abi    — the raw C-ABI alloc/dealloc + opaque-handle glue
 #   crates/render-io   — native GIF/PNG bin helpers (needs `image`)
@@ -26,7 +30,7 @@
 resolver = "2"
 members = [
     "crates/noise-core", "crates/dither-core", "crates/scene-core", "crates/background-core",
-    "crates/planet-core",
+    "crates/planet-core", "crates/belt-core", "crates/comet-core",
     "crates/sun-core", "crates/wasm-abi", "crates/render-io",
     "crates/planet", "crates/star", "crates/solar", "crates/bird",
     "crates/character", "crates/moon", "crates/asteroid", "crates/comet",

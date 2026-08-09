@@ -1,0 +1,32 @@
+[package]
+name = "belt-core"
+version = "0.1.0"
+edition = "2021"
+
+# THE asteroid renderer: the rock model, the seeded annulus scatter with its
+# Kirkwood-style resonance gaps, and the two ways a rock is drawn — a 1-3 px
+# depth-lit speck, or a lumpy Lambert-lit sprite with a cratered fbm surface.
+# One shader, two framings: `asteroid` points a camera at a lone ring of rubble
+# lit from a fixed off-screen sun, `solar` hangs the same rocks in a gap between
+# two orbits and lights them from the star at the centre.
+# Depends only on the dependency-free `*-core` rlibs, so the wasm builds that
+# pull it in stay tiny.
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+noise-core = { path = "../noise-core" }
+dither-core = { path = "../dither-core" }
+# For the seeded `Rng` the scatter draws from, and the camera the plotters place
+# rocks against.
+scene-core = { path = "../scene-core" }
+
+[features]
+# The WebGL2 instance records + GLSL. OFF by default, and that is load-bearing:
+# compiling it changes nothing about what the CPU renderer computes, but merely
+# adding another caller of the seeded helpers to this crate's LTO unit re-prices
+# their inlining and moves `out/` by a few /255 (see CLAUDE.md). The native
+# generators have no GPU, so they do not carry it; the wasm builds turn it on
+# through a target-specific dependency.
+gl = []

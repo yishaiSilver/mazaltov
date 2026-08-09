@@ -192,6 +192,11 @@
     <div class="ctl" id="nlodctl"><label for="nlod">Thin night side <b id="nlodV">on</b></label>
       <input type="checkbox" id="nlod" checked style="width:auto;accent-color:#f4b74a;cursor:pointer" /></div>
 
+    <div class="grp">Debris</div>
+    <div class="ctl"><label>Belt rocks <b id="beltV">100%</b></label><input type="range" id="belt" min="0" max="1" step="0.05" value="1" /></div>
+    <div class="ctl"><label>Rock size <b id="rsizeV">1.00×</b></label><input type="range" id="rsize" min="0.3" max="3" step="0.05" value="1" /></div>
+    <div class="ctl"><label>Comet tails <b id="tailV">1.00×</b></label><input type="range" id="tail" min="0" max="2" step="0.05" value="1" /></div>
+
     <div class="grp">Background</div>
     <div class="ctl"><label>Star density <b id="sdenV">0.50×</b></label><input type="range" id="sden" min="0" max="2" step="0.05" value="0.5" /></div>
     <div class="ctl"><label>Star parallax <b id="sparV">1.00×</b></label><input type="range" id="spar" min="0" max="3" step="0.05" value="1" /></div>
@@ -286,15 +291,81 @@ in vec3 v_col;
 out vec4 fragColor;
 void main() { fragColor = vec4(v_col, 1.0); }`;
 
+// --- the debris: instanced quads --------------------------------------------
+// A belt is hundreds of rocks and a comet is hundreds of soft discs, so neither
+// fits the two shapes above: point sprites cannot carry a rock's silhouette, and
+// a quad per body would be hundreds of draw calls. They come up from Rust as
+// INSTANCE records instead — packed by the same `belt-core` / `comet-core` walks
+// the CPU plots from — so a whole belt is four draws and a whole comet system is
+// one. Each vertex shader below is the record layout its crate's `.glsl` header
+// documents; get them out of step and the wrong floats reach the shader.
+
+// A rock speck: `(x0, y0, edge)` is the block `plot_speck` stamps, exactly.
+const VS_SPECK = `#version 300 es
+layout(location = 0) in vec3 a_rect;   // x0, y0, edge
+layout(location = 1) in vec3 a_col;
+uniform vec2 u_view;
+out vec3 v_col;
+void main() {
+  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 p = a_rect.xy + c * a_rect.z;
+  v_col = a_col;
+  gl_Position = vec4(p.x / u_view.x * 2.0 - 1.0, 1.0 - p.y / u_view.y * 2.0, 0.0, 1.0);
+}`;
+
+// A lit rock. The quad is the padded box `plot_sprite` walks (`reach`), because
+// the silhouette warp pushes the edge out past `rad` and a quad cropped to the
+// radius would shave the lumps off.
+const VS_ROCK = `#version 300 es
+layout(location = 0) in vec4 a_body;   // sx, sy, rad, reach
+layout(location = 1) in vec4 a_tint;   // rgb, depth shade
+layout(location = 2) in vec4 a_ofs;    // seed offsets xyz, tumble
+layout(location = 3) in vec4 a_light;  // unit light dir xyz
+uniform vec2 u_view;
+out vec3 v_body;
+out vec4 v_tint;
+out vec4 v_ofs;
+out vec3 v_light;
+void main() {
+  vec2 lo = floor(a_body.xy - a_body.w);
+  vec2 hi = ceil(a_body.xy + a_body.w) + 1.0;
+  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 p = mix(lo, hi, c);
+  v_body = a_body.xyz; v_tint = a_tint; v_ofs = a_ofs; v_light = a_light.xyz;
+  gl_Position = vec4(p.x / u_view.x * 2.0 - 1.0, 1.0 - p.y / u_view.y * 2.0, 0.0, 1.0);
+}`;
+
+// One additive disc of a comet's head. Below `DOT_RADIUS` (0.6) the CPU stops
+// integrating and writes a single full-strength pixel — a disc that small covers
+// no pixel centre — so the quad collapses to that same pixel here. The fragment
+// shader takes the matching branch.
+const VS_SPLAT = `#version 300 es
+layout(location = 0) in vec3 a_disc;   // cx, cy, rad
+layout(location = 1) in vec3 a_col;
+uniform vec2 u_view;
+out vec3 v_col;
+out vec3 v_disc;
+void main() {
+  vec2 lo, hi;
+  if (a_disc.z < 0.6) { lo = floor(a_disc.xy); hi = lo + 1.0; }
+  else { lo = floor(a_disc.xy - a_disc.z); hi = ceil(a_disc.xy + a_disc.z); }
+  vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  vec2 p = mix(lo, hi, c);
+  v_col = a_col; v_disc = a_disc;
+  gl_Position = vec4(p.x / u_view.x * 2.0 - 1.0, 1.0 - p.y / u_view.y * 2.0, 0.0, 1.0);
+}`;
+
 const glc = $("glstage");
 // GPU by default — it is the faster path and the one the shaders are written
 // for. `selectRenderer` demotes this to "wasm" at load if WebGL2 is missing.
 let gl = null, renderer = "gl";
 let progBg, progStar, progPlanet, progOrbit, ptVBO, ptVAO;
+let progSpeck, progRock, progSplat, speckMesh, rockMesh, splatMesh;
 let glBgPtr, glPtPtr, glBodyPtr, bgLen, bodyStride, bodyHeader, maxBodies;
+let glSpeckPtr, glRockPtr, glSplatPtr, speckStride, rockStride, splatStride, maxRocks, splatCap;
 let orbCap, starCap, ptStride, glFeat;
 let gpu = null;                      // adapter description, once a context exists
-let drawn = { bodies: 0, orbit: 0, stars: 0 };
+let drawn = { bodies: 0, orbit: 0, stars: 0, rocks: 0, splats: 0 };
 
 // --- GPU timing -------------------------------------------------------------
 // There is no WebGL API for GPU *utilization* or VRAM — browsers do not expose
@@ -429,20 +500,39 @@ function glInit() {
   progPlanet = glLink(VS_QUAD, pre + glSrc(4), "planet",
     ["U", "u_seed", "u_feat", "u_size", "u_vh", "u_palette", "u_rect", "u_view"]);
   progOrbit = glLink(VS_POINT, FS_POINT, "orbit", ["u_view", "u_size"]);
+  progSpeck = glLink(VS_SPECK, pre + glSrc(5), "speck", ["u_view", "u_vh"]);
+  progRock = glLink(VS_ROCK, pre + glSrc(6), "rock", ["u_view", "u_vh"]);
+  progSplat = glLink(VS_SPLAT, pre + glSrc(7), "splat", ["u_view", "u_vh"]);
 
   bgLen = wasm.gl_backdrop_len();
   bodyStride = wasm.gl_body_stride();
   bodyHeader = wasm.gl_body_header();
   maxBodies = wasm.gl_max_bodies();
   ptStride = wasm.gl_point_stride();
-  // Orbits: the planet cap x `paint_orbit`'s steps. Stars: generous enough for a
-  // big viewport at high density — `gl_star_points` truncates rather than
-  // overruns, and reports the count back. Both live in one buffer, back to back.
-  orbCap = 16 * 220;
+  // Orbits: every planet's dashed path plus every comet's, from Rust so the two
+  // step counts stay in one place. Stars: generous enough for a big viewport at
+  // high density — `gl_star_points` truncates rather than overruns, and reports
+  // the count back. Both live in one buffer, back to back.
+  orbCap = wasm.gl_orbit_cap();
   starCap = 24000;
   glBgPtr = wasm.alloc(bgLen * 4);
   glPtPtr = wasm.alloc((orbCap + starCap) * ptStride * 4);
   glBodyPtr = wasm.alloc(maxBodies * bodyStride * 4);
+
+  // The debris instance buffers. Both belt buffers are sized for the WHOLE belt:
+  // how many of a seed's rocks are big enough to be sprites is a property of the
+  // seed, not a bound.
+  speckStride = wasm.gl_speck_stride();
+  rockStride = wasm.gl_rock_stride();
+  splatStride = wasm.gl_splat_stride();
+  maxRocks = wasm.gl_max_rocks();
+  splatCap = wasm.gl_splat_cap();
+  glSpeckPtr = wasm.alloc(maxRocks * speckStride * 4);
+  glRockPtr = wasm.alloc(maxRocks * rockStride * 4);
+  glSplatPtr = wasm.alloc(splatCap * splatStride * 4);
+  speckMesh = mkInstMesh(speckStride, [3, 3]);
+  rockMesh = mkInstMesh(rockStride, [4, 4, 4, 4]);
+  splatMesh = mkInstMesh(splatStride, [3, 3]);
 
   glFeat = wasm.gl_feat();
   gpu = describeGPU(gl);
@@ -457,6 +547,52 @@ function glInit() {
   gl.vertexAttribPointer(1, 3, gl.FLOAT, false, ptStride * 4, 8);
   gl.bindVertexArray(null);
   return gl;
+}
+
+/// A VAO + VBO for instanced quads: `comps` are the attribute widths in floats,
+/// laid out back to back across `stride`. Every attribute has divisor 1 — the
+/// quad's four corners come from `gl_VertexID`, so there is no per-vertex data
+/// at all and the whole mesh is the instance buffer.
+function mkInstMesh(stride, comps) {
+  const vao = gl.createVertexArray(), vbo = gl.createBuffer();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  let off = 0;
+  comps.forEach((size, i) => {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, size, gl.FLOAT, false, stride * 4, off * 4);
+    gl.vertexAttribDivisor(i, 1);
+    off += size;
+  });
+  gl.bindVertexArray(null);
+  return { vao, vbo };
+}
+
+/// Upload `n` instance records from wasm memory and draw them as one quad each.
+function drawInstances(prog, mesh, ptr, n, stride, w, h) {
+  if (n <= 0) return 0;
+  gl.bindVertexArray(mesh.vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(wasm.memory.buffer, ptr, n * stride), gl.DYNAMIC_DRAW);
+  gl.useProgram(prog);
+  gl.uniform2f(prog.loc.u_view, w, h);
+  gl.uniform1i(prog.loc.u_vh, h);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+  gl.bindVertexArray(null);
+  return n;
+}
+
+/// One half of the asteroid belt: its dust, then its lit rocks. Both are OPAQUE
+/// — `plot_speck` and `plot_sprite` composite over the background rather than
+/// blending — so blending is off, and the two passes go in this order because
+/// that is the order the CPU plots them in.
+function drawBeltHalf(near, w, h, cam, zoomArg, t) {
+  gl.disable(gl.BLEND);
+  const ns = wasm.gl_belt_specks(sys, glSpeckPtr, maxRocks, w, h, cam.x, cam.y, zoomArg, t, near);
+  drawInstances(progSpeck, speckMesh, glSpeckPtr, ns, speckStride, w, h);
+  const nr = wasm.gl_belt_rocks(sys, glRockPtr, maxRocks, w, h, cam.x, cam.y, zoomArg, t, near);
+  drawInstances(progRock, rockMesh, glRockPtr, nr, rockStride, w, h);
+  return ns + nr;
 }
 
 /// One GPU frame. `finish()` before returning, so the caller's clock measures
@@ -504,7 +640,10 @@ function renderGLScene(w, h, cam, zoomArg, bgPanX, bgPanY, tOrbit, tSpin, tSun) 
     gl.bindVertexArray(null);
   }
 
-  // 3 — the bodies, back to front. Alpha over is the painter's algorithm `blit`
+  // 3 — the far half of the asteroid belt, before anything it can pass behind.
+  let rocks = drawBeltHalf(0, w, h, cam, zoomArg, tOrbit);
+
+  // 4 — the bodies, back to front. Alpha over is the painter's algorithm `blit`
   // implemented by hand, so the depth sort reads the same.
   const n = wasm.gl_bodies(sys, glBodyPtr, w, h, cam.x, cam.y, zoomArg, tOrbit, tSpin, tSun);
   if (n > 0) {
@@ -534,7 +673,20 @@ function renderGLScene(w, h, cam, zoomArg, bgPanX, bgPanY, tOrbit, tSpin, tSun) 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
   }
-  drawn = { bodies: n, orbit: nOrb, stars: nStar };
+
+  // 5 — the near half of the belt, over the bodies.
+  rocks += drawBeltHalf(1, w, h, cam, zoomArg, tOrbit);
+
+  // 6 — the comets. Each head is a stream of soft additive discs; `ONE, ONE` is
+  // `add_px`, and the fragment shader emits whole 255ths so the sum lands on
+  // exactly the byte the CPU computes rather than half a level off it, a couple
+  // of hundred discs deep.
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  const nSplat = wasm.gl_comet_splats(sys, glSplatPtr, splatCap, w, h, cam.x, cam.y, zoomArg, tOrbit);
+  drawInstances(progSplat, splatMesh, glSplatPtr, nSplat, splatStride, w, h);
+
+  drawn = { bodies: n, orbit: nOrb, stars: nStar, rocks, splats: nSplat };
   tqEnd(tq);
   tqPoll();   // reads a query from a few frames ago, so it never stalls
   // Deliberately no `finish()`. It would make the render timer below honest at
@@ -573,7 +725,7 @@ let seed = 7, pix = 1;
 let tOrbit = 0, tSpin = 0, tSun = 0;
 let orbitSpeed = 1, planetRot = 1, starRot = 1;
 let follow = -1;                        // planet index the camera tracks, or -1
-let planetKinds = [], sunKind = 0, nPlanets = 0;
+let planetKinds = [], sunKind = 0, nPlanets = 0, nRocks = 0, nComets = 0;
 let last = performance.now();
 let curW = 0, curH = 0, curZoom = 1;    // last frame's render dims + render-px/world
 // Background scroll = accumulated SCREEN-space camera pan (Δcam·zoom summed), so
@@ -591,6 +743,10 @@ let perfPrev = performance.now(), perfDrawn = 0, bgSig = "", bgRedrewInWindow = 
 // (structural — needs a rebuild). countAuto keeps the seed-derived count until
 // the user sets one.
 let vSpacing = 1, vPsize = 1, vSsize = 1, vPpix = 1, vSpix = 1, vPdetail = 160, vSdetail = 110, vStarDen = 0.5, vStarPar = 1;
+// Debris. `vRockSize` is a MULTIPLIER on the system's own default: that default
+// scales with the system's extent (see `default_rock_size`), so a slider holding
+// an absolute world radius would mean something different in every system.
+let vBelt = 1, vRockSize = 1, vTail = 1, rockSize0 = 1;
 // Adaptive detail. Body tile resolution is by far the steepest cost knob in the
 // scene — measured, dropping the cap from 160 to 56 is a ~2x frame — and it
 // degrades the way pixel art wants to, by getting chunkier rather than blurrier.
@@ -650,6 +806,12 @@ function applyView() {
   if (sys) wasm.system_set_view(sys, vSpacing, vPsize, vSsize, vPpix, vSpix, autoDetail ? effDetail : vPdetail, vSdetail, vStarDen, vStarPar);
 }
 
+// The belt + comet knobs. Separate from applyView because the rock scale is
+// relative to whatever this system generated.
+function applyDebris() {
+  if (sys) wasm.system_set_debris(sys, vBelt, rockSize0 * vRockSize, vTail);
+}
+
 // (Re)build the system for the current seed + planet count and re-apply the
 // view multipliers. Does NOT touch the camera — callers decide whether to fit.
 function buildSystem() {
@@ -667,7 +829,14 @@ function buildSystem() {
   if (sys) wasm.system_set_orbit_width(sys, vOrbitW);
   if (sys) wasm.system_set_eccentricity(sys, vEcc);
   if (sys) wasm.system_set_night_lod(sys, $("nlod").checked ? 1 : 0);
-  $("sysinfo").textContent = `${SUN_NAMES[sunKind] ?? "star"} · ${nPlanets} planets · seed ${seed}`;
+  // The generated rock scale is the slider's 1.00x — read it before any
+  // set_debris call overwrites it.
+  rockSize0 = wasm.belt_rock_size(sys);
+  nRocks = wasm.belt_rock_count(sys);
+  nComets = wasm.system_comet_count(sys);
+  applyDebris();
+  $("sysinfo").textContent =
+    `${SUN_NAMES[sunKind] ?? "star"} · ${nPlanets} planets · ${nRocks} rocks · ${nComets} comet${nComets === 1 ? "" : "s"} · seed ${seed}`;
 }
 
 // A new seed: rebuild and re-frame the whole system.
@@ -780,7 +949,7 @@ function updatePerf(now, renderMs, frameMs) {
       : `GPU ${esc(label)}`;
     $("pfGpu").title = `${gpu.vendor} — ${gpu.name}`;
     $("pfDraw").textContent =
-      `draw ${drawn.bodies} bodies · ${drawn.stars} stars · ${drawn.orbit} orbit`;
+      `draw ${drawn.bodies} bodies · ${drawn.rocks} rocks · ${drawn.splats} discs · ${drawn.stars} stars`;
     // The real number, where the browser allows it: not how long the calls took
     // to issue, but how long the GPU spent on them.
     $("pfGpuMs").textContent = !tqExt
@@ -1027,6 +1196,14 @@ liveMul("pdet", "pdetV", v => { vPdetail = v; effDetail = Math.min(effDetail, v)
 liveMul("sdet", "sdetV", v => vSdetail = v, v => String(v | 0));
 liveMul("sden", "sdenV", v => vStarDen = v, v => v.toFixed(2) + "×");
 liveMul("spar", "sparV", v => vStarPar = v, v => v.toFixed(2) + "×");
+
+// Debris: a rescale of the same rocks and the same comets, never a rebuild.
+const liveDebris = (id, valId, set, fmt) => $(id).addEventListener("input", () => {
+  const v = parseFloat($(id).value); set(v); $(valId).textContent = fmt(v); applyDebris();
+});
+liveDebris("belt", "beltV", v => vBelt = v, v => Math.round(v * 100) + "%");
+liveDebris("rsize", "rsizeV", v => vRockSize = v, v => v.toFixed(2) + "×");
+liveDebris("tail", "tailV", v => vTail = v, v => v.toFixed(2) + "×");
 window.addEventListener("resize", setupCanvas);
 
 async function main() {

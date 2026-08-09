@@ -1,0 +1,29 @@
+[package]
+name = "comet-core"
+version = "0.1.0"
+edition = "2021"
+
+# THE comet renderer: the Keplerian orbit, and the head — two anti-sunward
+# plumes, a coma and a nucleus — streamed as additive soft discs. One renderer,
+# two framings: `comet` puts a lone visitor and its star in frame, `solar` hangs
+# the same comets on eccentric orbits inside a whole system.
+# Depends only on the dependency-free `*-core` rlibs, so the wasm builds that
+# pull it in stay tiny.
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+noise-core = { path = "../noise-core" }
+dither-core = { path = "../dither-core" }
+# For the camera the head is placed against and the orbit tilt.
+scene-core = { path = "../scene-core" }
+
+[features]
+# The WebGL2 instance records + GLSL. OFF by default, and that is load-bearing:
+# compiling it changes nothing about what the CPU renderer computes, but merely
+# adding another caller of the seeded helpers to this crate's LTO unit re-prices
+# their inlining and moves `out/` by a few /255 (see CLAUDE.md). The native
+# generators have no GPU, so they do not carry it; the wasm builds turn it on
+# through a target-specific dependency.
+gl = []

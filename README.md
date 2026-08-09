@@ -1,7 +1,7 @@
 # mazalot
 
 <p align="center">
-  <img src="docs/solar.gif" width="480" alt="A procedurally generated solar system: four worlds orbiting a blue-white star on dotted elliptical paths, against a parallax starfield.">
+  <img src="docs/solar.gif" width="480" alt="A procedurally generated solar system: four worlds orbiting a blue-white star on dotted elliptical paths, with an asteroid belt and two comets, against a parallax starfield.">
 </p>
 <p align="center">
   <em>One seed, randomly generated. <a href="crates/solar/README.md">solar</a></em>
@@ -23,7 +23,7 @@ Each has its own README with the detail.
 |---|---|
 | [`planet`](crates/planet/README.md) | One planet filling the frame: 26 types, a full slider panel, an ablation lab and a worker pool. |
 | [`star`](crates/star/README.md) | One star filling the frame: granulation, sunspots, prominences, corona, 8 spectral types. |
-| [`solar`](crates/solar/README.md) | A draggable, zoomable solar system — a star with worlds in eccentric orbit, on the CPU or the GPU. |
+| [`solar`](crates/solar/README.md) | A draggable, zoomable solar system — a star, worlds in eccentric orbit, an asteroid belt and comets, on the CPU or the GPU. |
 | [`moon`](crates/moon/README.md) | A world with moons orbiting it, depth-sorted so they pass in front of and behind. |
 | [`comet`](crates/comet/README.md) | A comet on an eccentric orbit, its anti-sunward tail swinging through perihelion. |
 | [`asteroid`](crates/asteroid/README.md) | A drifting, perspective-squashed asteroid belt. |
@@ -40,6 +40,8 @@ Each has its own README with the detail.
 | [`background-core`](crates/background-core/README.md) | **The** backdrop: dithered ground, seeded nebula, parallax star layers, and the cache a pan scrolls instead of rebuilding. |
 | [`planet-core`](crates/planet-core/README.md) | **The** planet renderer: 26-type table, sphere shader, weather, rings, moons, and the GLSL port of all of it. |
 | [`sun-core`](crates/sun-core/README.md) | The compact star tile — granulation plus a corona that is tabulated rather than shaded. |
+| [`belt-core`](crates/belt-core/README.md) | **The** asteroid renderer: a seeded annulus with Kirkwood gaps, depth-lit specks and lumpy Lambert-lit sprites. |
+| [`comet-core`](crates/comet-core/README.md) | **The** comet: a Keplerian orbit, and a head built entirely out of one soft additive disc. |
 | [`wasm-abi`](crates/wasm-abi/README.md) | `alloc`/`dealloc` and opaque-handle macros for the raw C ABI. No wasm-bindgen. |
 | [`render-io`](crates/render-io/README.md) | The only crate that touches `image`: GIF/poster helpers and the parallel GIF encoder. |
 
@@ -54,7 +56,7 @@ crates/<name>/src/bin/*.rs  native generators, behind the `native` feature
 crates/<name>/web/          the browser demo (index.html + a committed .wasm)
 ```
 
-The library layer is 8 crates / 1,886 lines and stacks in one direction only:
+The library layer is 10 crates / ~3,900 lines and stacks in one direction only:
 
 ```
                           render-io ──── image, gif, rayon (the only third-party deps)
@@ -64,29 +66,40 @@ noise-core ──┬── dither-core ──┬── background-core ── so
              │                 │
              └── scene-core ───┼── planet-core ────── planet, solar, moon
                                │
-                               └── sun-core ───────── solar, comet
+                               ├── sun-core ───────── solar, comet
+                               │
+                               ├── belt-core ──────── asteroid, solar
+                               │
+                               └── comet-core ─────── comet, solar
 ```
 
 ● declared in that crate's `Cargo.toml` · ○ transitive · `render-io` is always
 behind the `native` feature, so the wasm build never sees it.
 
+Lines below are non-blank, non-comment Rust under each crate's `src/` — the code,
+not the (dense) commentary or the GLSL beside it.
+
 | library crate      | lines | planet | star | solar | moon | comet | asteroid |
 |--------------------|------:|:------:|:----:|:-----:|:----:|:-----:|:--------:|
-| `noise-core`       |   618 |   ○    |  ●   |   ●   |  ●   |   ●   |    ●     |
-| `dither-core`      |    31 |   ○    |  ●   |   ○   |  ●   |   ●   |    ●     |
-| `scene-core`       |   130 |   ○    |  ·   |   ●   |  ●   |   ●   |    ●     |
-| `background-core`  |   365 |   ·    |  ·   |   ●   |  ●   |   ●   |    ●     |
-| `planet-core`      |   815 |   ●    |  ·   |   ●   |  ●   |   ·   |    ·     |
-| `sun-core`         |   124 |   ·    |  ·   |   ●   |  ·   |   ●   |    ·     |
-| `wasm-abi`         |    87 |   ●    |  ●   |   ●   |  ●   |   ●   |    ●     |
-| `render-io`        |   240 |   ●    |  ●   |   ●   |  ●   |   ●   |    ●     |
-| **`lib.rs`**       |       | **18** | 567  |  767  | 503  |  557  |   490    |
-| **`wasm.rs`**      |       |   93   |  58  |  166  |  76  |   79  |    71    |
+| `noise-core`       |   446 |   ○    |  ●   |   ●   |  ●   |   ●   |    ●     |
+| `dither-core`      |    18 |   ○    |  ●   |   ○   |  ●   |   ●   |    ●     |
+| `scene-core`       |   301 |   ○    |  ·   |   ●   |  ●   |   ●   |    ●     |
+| `background-core`  |   580 |   ·    |  ·   |   ●   |  ●   |   ●   |    ●     |
+| `planet-core`      |  1071 |   ●    |  ·   |   ●   |  ●   |   ·   |    ·     |
+| `sun-core`         |   399 |   ·    |  ·   |   ●   |  ·   |   ●   |    ·     |
+| `belt-core`        |   544 |   ·    |  ·   |   ●   |  ·   |   ·   |    ●     |
+| `comet-core`       |   373 |   ·    |  ·   |   ●   |  ·   |   ●   |    ·     |
+| `wasm-abi`         |    52 |   ●    |  ●   |   ●   |  ●   |   ●   |    ●     |
+| `render-io`        |   148 |   ●    |  ●   |   ●   |  ●   |   ●   |    ●     |
+| **`lib.rs`**       |       |  **3** | 369  |  722  | 344  |  153  |   119    |
+| **`wasm.rs`**      |       |  147   |  34  |  297  |  50  |   49  |    41    |
 
 Three rules hold the shape:
 
 - **One renderer per thing.** `planet-core` is the only planet shader,
-  `background-core` the only sky. A new framing goes into the core crate; a
+  `background-core` the only sky, `belt-core` the only rock, `comet-core` the only
+  tail. A new framing goes into the core crate — `solar`'s belt is lit from a star
+  instead of an off-screen sun, and that is a `RockLight`, not a second shader. A
   "simpler" copy in a new crate has been removed once already.
 - **Demo crates never depend on each other.** They are cdylibs whose `#[no_mangle]`
   exports collide at link time in the wasm build. Share through an rlib — which is
@@ -132,9 +145,10 @@ the wasm inlined as base64 — no server needed, hostable anywhere. See
 ## Rendering on the GPU
 
 `planet` and `solar` default to **WebGL2**, falling back to the wasm CPU renderer
-when it is missing. Four `.glsl` files are the sanctioned second implementation:
-`noise-core`'s prelude, plus `planet-core`'s, `background-core`'s and `sun-core`'s
-bodies.
+when it is missing. Seven `.glsl` files are the sanctioned second implementation:
+`noise-core`'s prelude and `dither-core`'s, plus `planet-core`'s,
+`background-core`'s and `sun-core`'s bodies and `belt-core`'s two and
+`comet-core`'s one.
 
 The port is cheap because the noise is **integer math** — `hash3` and `value_noise`
 are wrapping multiplies, xors and shifts, with nothing a driver may round its own
@@ -148,11 +162,14 @@ full-screen serial work, and a camera following a planet invalidates its cache
 every frame — an Amdahl term no worker pool removes. Moving the whole frame deletes
 that term instead, and nothing is read back at all.
 
-Two things carried over, both explained in the crate pages:
-[a scene is a draw list, not pixels](crates/solar/README.md#on-the-gpu), and
+Three things carried over, all explained in the crate pages:
+[a scene is a draw list, not pixels](crates/solar/README.md#on-the-gpu),
 [scatter, don't gather](crates/background-core/README.md#scatter-dont-gather) — the
 first backdrop shader tested 27 cells per pixel for its stars and cost 4× what
-point sprites do.
+point sprites do — and, for a population that is neither one fullscreen pass nor a
+handful of quads, [instancing](crates/belt-core/README.md#webgl2): a belt's
+hundreds of rocks and a comet's hundreds of discs come up from Rust as instance
+records, so a whole belt is four draw calls.
 
 **The GPU is checkable here, not measurable.** This container has no `/dev/dri`, so
 the only WebGL2 available is ANGLE over SwiftShader — a software rasterizer. It

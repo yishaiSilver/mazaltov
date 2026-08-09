@@ -7,101 +7,45 @@
 //! `ORBIT_FLATTEN` trick `solar` uses for its orbits). Same seed => the same belt,
 //! forever.
 //!
-//! This crate leans on the workspace's shared, dependency-free `*-core` rlibs
-//! (`noise-core`/`dither-core` for the compact noise/color/dither primitives,
-//! `scene-core` for the camera + orbit helpers) plus its own tiny lit-sprite
-//! renderer for the few big rocks, tuned to read at the handful-of-pixels scale
-//! a belt view needs. The new work here is the layer on top — a Keplerian-ish
-//! annulus with tasteful Kirkwood density gaps, cheap depth-shaded specks, and a
-//! draggable camera.
+//! The rocks themselves — the seeded annulus scatter with its Kirkwood-style
+//! density gaps, the depth-lit specks and the lumpy Lambert-lit sprites — are
+//! `belt-core`'s, shared verbatim with the belt `solar` hangs between two
+//! planetary orbits. What this crate adds is the *framing*: an empty focus with
+//! a faint marker on it, a quiet two-layer sky, and a sun that is off the edge of
+//! the picture rather than in the middle of it ([`belt_core::FIXED_SUN_DIR`]).
 //!
 //! Pipeline per frame (see [`render_belt`]):
 //!   1. paint the dark parallax starfield for the current camera,
-//!   2. sort the rocks back-to-front by orbital depth,
-//!   3. plot each rock — most as a 1–3px depth-lit speck (`solar`'s star
-//!      cell-plot loop in spirit), a few big ones as lumpy Lambert-lit sprites
-//!      with a cratered fbm surface, so the belt has texture up close.
+//!   2. dot in the central focus marker,
+//!   3. hand the belt to `belt-core`, which sorts the rocks back-to-front by
+//!      orbital depth and plots each as a speck or a sprite.
 //!
 //! The heavy cost is the handful of sprites; the specks are near-free point
 //! plots, so the whole scene stays cheap enough to render live while the user
 //! drags — exactly the "bake-or-stay-small" guidance in the workspace README.
 
-use std::f32::consts::TAU;
-
 // ===========================================================================
 // Shared primitives (noise-core / dither-core) — see the workspace manifest.
 // ===========================================================================
 
-use dither_core::bayer;
-use noise_core::{clamp01, fbm, hash3, mix, smoothstep, worley, Rgb};
+use noise_core::{clamp01, hash3, smoothstep};
 
-// Shared scene-compositor primitives (camera, world→screen, seeded RNG, tilt).
+// Shared scene-compositor primitives (camera, world→screen, seeded RNG).
 // Camera is re-exported because it's part of this crate's public API (wasm.rs /
 // the native bin reference `asteroid::Camera`).
 pub use scene_core::Camera;
-use scene_core::{to_screen, Rng, ORBIT_FLATTEN};
+use scene_core::{to_screen, Rng};
 
 // The shared deep-space backdrop, common to every scene crate.
 use background_core::{paint_backdrop, paint_stars, Backdrop, StarLayer, StarTints, Starfield};
 
-/// Bounded, decorrelated per-rock noise offsets — the belt uses a 220-unit span
-/// (small enough that f32 precision holds and the noise doesn't collapse).
-fn seed_offsets(seed: u32) -> [f32; 3] {
-    noise_core::seed_offsets(seed, 220.0)
-}
-
-/// Ordered-dither quantize to kill banding while staying crisp under motion.
-/// The belt uses 22 levels; the shared 8x8 Bayer path lives in `dither-core`.
-fn quant(o: Rgb, bx: f32) -> Rgb {
-    dither_core::quant(o, bx, 22.0, 0.7)
-}
+// THE rock renderer, shared with `solar`.
+use belt_core::{paint_rocks, Half, RockLight, FIXED_SUN_DIR};
+pub use belt_core::Asteroid;
 
 // ===========================================================================
 // Belt generation
 // ===========================================================================
-
-/// Fixed off-screen sun direction the big rocks are lit from, in the tile's
-/// screen frame (+x right, +y up, +z toward viewer). Upper-left, angled at the
-/// camera so terminators fall pleasingly rather than dead edge-on.
-const SUN_DIR: [f32; 3] = [-0.60, 0.55, 0.58];
-
-/// Rock albedos: a spread of carbonaceous greys and stony red-browns. One is
-/// picked per rock by seed and tinted by its brightness.
-const ROCK_TINTS: &[Rgb] = &[
-    [0.52, 0.50, 0.47], // grey stone
-    [0.44, 0.41, 0.39], // dark grey
-    [0.56, 0.46, 0.36], // tan
-    [0.50, 0.38, 0.30], // red-brown
-    [0.40, 0.36, 0.34], // sooty carbon
-    [0.60, 0.55, 0.48], // pale dust
-];
-
-/// One rock on its orbit. Distances are in **world units** (see [`render_belt`]
-/// for how world → screen works); angles are radians.
-#[derive(Clone, Copy)]
-pub struct Asteroid {
-    pub orbit: f32,   // orbital radius, world units
-    pub radius: f32,  // body radius, world units
-    pub speed: f32,   // angular speed, radians per unit time
-    pub phase: f32,   // angle at time 0
-    pub spin: f32,    // sprite tumble turns per unit time (big rocks only)
-    pub big: bool,    // rendered as a lit sprite (true) or a cheap speck (false)
-    pub tint: Rgb,    // surface albedo
-    pub seed: u32,    // this rock's noise seed
-}
-
-impl Asteroid {
-    /// World-space position + a depth key at time `t`. `spacing` scales the
-    /// orbit radius (a live UI multiplier). Depth > 0 means the rock is on the
-    /// near side of the ring (drawn in front, a touch brighter and larger).
-    fn at(&self, t: f32, spacing: f32) -> (f32, f32, f32) {
-        let a = self.phase + self.speed * t;
-        let (s, c) = a.sin_cos();
-        let x = c * self.orbit * spacing;
-        let y = s * self.orbit * ORBIT_FLATTEN * spacing;
-        (x, y, s) // depth = sin(a): +1 at the front of the ellipse
-    }
-}
 
 /// A whole generated asteroid belt: an empty focus ringed by many rocks.
 /// Deterministic in `seed`. The `view` multipliers below are live, UI-tunable
@@ -141,55 +85,10 @@ impl Belt {
             auto
         };
 
-        // Two or three Kirkwood-style resonance gaps at seed-varied radii — thin
-        // low-density annuli that give the belt structure without a texture.
-        let gaps = [
-            (rng.range(0.18, 0.34), rng.range(0.030, 0.055)),
-            (rng.range(0.44, 0.60), rng.range(0.028, 0.050)),
-            (rng.range(0.70, 0.86), rng.range(0.024, 0.045)),
-        ];
-
-        // Reference radius for the Keplerian speed law (inner sweeps faster).
-        let kref = inner;
-
-        let mut rocks = Vec::with_capacity(count);
-        for i in 0..count {
-            // Sample an orbit radius, biased away from the gaps by rejection.
-            let mut orbit = inner;
-            for _ in 0..6 {
-                let cand = rng.range(inner, outer);
-                let rn = (cand - inner) / (outer - inner);
-                orbit = cand;
-                if rng.f() < belt_density(rn, &gaps) {
-                    break;
-                }
-            }
-
-            // A small fraction are "big" rocks rendered as lit sprites; the rest
-            // are tiny lit specks.
-            let big = rng.below(0.055);
-            let radius = if big {
-                rng.range(3.2, 6.6)
-            } else {
-                rng.range(0.55, 1.7)
-            };
-
-            // Keplerian-ish: inner rocks sweep faster. Direction shared so the
-            // whole belt revolves the same way. A little per-rock jitter keeps
-            // the ring from looking like a rigid turntable.
-            let speed = 0.55 * (kref / orbit).powf(1.5) * rng.range(0.9, 1.1);
-            let phase = rng.range(0.0, TAU);
-            let spin = rng.range(0.2, 0.8) * if rng.below(0.5) { -1.0 } else { 1.0 };
-
-            // Rocky albedo tinted by a per-rock brightness (carbonaceous rocks
-            // are dim, stony ones catch more light).
-            let base = ROCK_TINTS[(rng.f() * ROCK_TINTS.len() as f32) as usize % ROCK_TINTS.len()];
-            let bright = rng.range(0.45, 1.0);
-            let tint = [base[0] * bright, base[1] * bright, base[2] * bright];
-
-            let rseed = seed.wrapping_mul(2_654_435_761).wrapping_add(i as u32 * 40_503 + 1);
-            rocks.push(Asteroid { orbit, radius, speed, phase, spin, big, tint, seed: rseed });
-        }
+        // The gaps and the rocks both come off this generator, in that order.
+        // 5.5% sprites: this demo's camera is close enough that a generous share
+        // of resolvable rocks reads as texture rather than as clutter.
+        let rocks = belt_core::scatter(&mut rng, seed, inner, outer, count, 0.055);
 
         Belt {
             seed,
@@ -222,21 +121,6 @@ impl Belt {
     pub fn extent(&self) -> f32 {
         self.outer * self.spacing + 12.0
     }
-}
-
-/// Belt population density in [0, 1] at normalized radius `rn` (0 = inner rim,
-/// 1 = outer rim): a soft-edged plateau carved by a few Gaussian resonance gaps.
-fn belt_density(rn: f32, gaps: &[(f32, f32); 3]) -> f32 {
-    // Fade the very rims so the ring has soft edges, not hard walls.
-    let mut d = smoothstep(0.0, 0.10, rn) * smoothstep(1.0, 0.90, rn);
-    // A gentle overall crest so the middle is richer than the edges.
-    d *= 0.7 + 0.3 * (1.0 - (rn - 0.5).abs() * 2.0);
-    // Carve the gaps.
-    for &(center, width) in gaps {
-        let x = (rn - center) / width;
-        d *= 1.0 - 0.9 * (-x * x).exp();
-    }
-    clamp01(d)
 }
 
 // ===========================================================================
@@ -309,129 +193,6 @@ fn paint_center(out: &mut [u8], w: u32, h: u32, cam: &Camera) {
 }
 
 // ===========================================================================
-// Rock rendering
-// ===========================================================================
-
-/// Depth → brightness: rocks on the near side (depth ~ +1) catch a touch more
-/// light than those on the far side (depth ~ −1). A subtle read, not a spotlight.
-fn depth_shade(depth: f32) -> f32 {
-    0.66 + 0.34 * (0.5 + 0.5 * depth)
-}
-
-/// Plot a tiny lit speck: a `d`×`d` block of the rock's tint, dithered. `d` is
-/// derived from the on-screen radius and clamped to the 1–3px "belt dust" band.
-/// Composited opaquely over the background — cheap, no per-pixel lighting.
-fn plot_speck(out: &mut [u8], w: u32, h: u32, sx: f32, sy: f32, rad_px: f32, tint: Rgb, shade: f32) {
-    let d = ((rad_px * 2.0).round() as i32).clamp(1, 3);
-    let x0 = (sx - d as f32 * 0.5).round() as i32;
-    let y0 = (sy - d as f32 * 0.5).round() as i32;
-    let col = [tint[0] * shade, tint[1] * shade, tint[2] * shade];
-    for oy in 0..d {
-        let py = y0 + oy;
-        if py < 0 || py >= h as i32 {
-            continue;
-        }
-        for ox in 0..d {
-            let px = x0 + ox;
-            if px < 0 || px >= w as i32 {
-                continue;
-            }
-            let q = quant(col, bayer(px as u32, py as u32));
-            let idx = ((py as u32 * w + px as u32) * 4) as usize;
-            out[idx] = (q[0] * 255.0) as u8;
-            out[idx + 1] = (q[1] * 255.0) as u8;
-            out[idx + 2] = (q[2] * 255.0) as u8;
-            out[idx + 3] = 255;
-        }
-    }
-}
-
-/// Render a big rock as a lumpy Lambert-lit sprite, composited into `out` at
-/// screen `(sx, sy)`. The silhouette is a disc warped by a low-frequency radial
-/// noise (so no two rocks share an outline), the surface is a cratered fbm, and
-/// lighting is Lambert against the fixed [`SUN_DIR`]. `spin_a` tumbles the
-/// surface/silhouette so the rock turns as it drifts.
-fn plot_sprite(
-    out: &mut [u8],
-    w: u32,
-    h: u32,
-    sx: f32,
-    sy: f32,
-    rad_px: f32,
-    tint: Rgb,
-    shade: f32,
-    seed: u32,
-    spin_a: f32,
-) {
-    // The silhouette warp can push the edge out to ~1.3 radii; pad the box.
-    let reach = rad_px * 1.34 + 1.5;
-    let x0 = (sx - reach).floor() as i32;
-    let y0 = (sy - reach).floor() as i32;
-    let x1 = (sx + reach).ceil() as i32;
-    let y1 = (sy + reach).ceil() as i32;
-    let ofs = seed_offsets(seed);
-    let (sina, cosa) = spin_a.sin_cos();
-    let l = SUN_DIR;
-
-    for py in y0..=y1 {
-        if py < 0 || py >= h as i32 {
-            continue;
-        }
-        for px in x0..=x1 {
-            if px < 0 || px >= w as i32 {
-                continue;
-            }
-            let nx = (px as f32 + 0.5 - sx) / rad_px;
-            let ny = (sy - (py as f32 + 0.5)) / rad_px;
-            let r = (nx * nx + ny * ny).sqrt();
-
-            // Low-freq radial warp of the unit boundary → an irregular lump.
-            let theta = ny.atan2(nx) + spin_a;
-            let warp = fbm(theta.cos() * 1.7 + ofs[0], theta.sin() * 1.7 + ofs[1], 3.0, 3);
-            let edge = 0.78 + 0.34 * warp; // silhouette radius in [~0.78, ~1.12]
-            if r > edge {
-                continue;
-            }
-
-            // Fake a rounded surface inside the warped silhouette.
-            let rn = (r / edge).min(1.0);
-            let nz = (1.0 - rn * rn).max(0.0).sqrt();
-            // Rotate the surface point about Y by the tumble so craters drift.
-            let ssx = nx * cosa + nz * sina + ofs[0];
-            let ssy = ny + ofs[1];
-            let ssz = -nx * sina + nz * cosa + ofs[2];
-
-            // Cratered, mottled albedo.
-            let mott = fbm(ssx * 3.0, ssy * 3.0, ssz * 3.0, 4);
-            let pit = smoothstep(0.16, 0.0, worley(ssx * 2.4, ssy * 2.4, ssz * 2.4));
-            let mut col = [
-                tint[0] * (0.72 + 0.5 * mott),
-                tint[1] * (0.72 + 0.5 * mott),
-                tint[2] * (0.72 + 0.5 * mott),
-            ];
-            col = mix(col, [col[0] * 0.5, col[1] * 0.5, col[2] * 0.52], pit * 0.7);
-
-            // Lambert against the sun, with a little ambient fill.
-            let diff = (nx * l[0] + ny * l[1] + nz * l[2]).max(0.0);
-            let lit = (0.14 + 0.9 * diff) * shade;
-            let mut o = [col[0] * lit, col[1] * lit, col[2] * lit];
-
-            // Crisp darkened limb for sprite readability.
-            if rn > 1.0 - 1.6 / rad_px {
-                o = [o[0] * 0.34, o[1] * 0.34, o[2] * 0.38];
-            }
-
-            let q = quant(o, bayer(px as u32, py as u32));
-            let idx = ((py as u32 * w + px as u32) * 4) as usize;
-            out[idx] = (q[0] * 255.0) as u8;
-            out[idx + 1] = (q[1] * 255.0) as u8;
-            out[idx + 2] = (q[2] * 255.0) as u8;
-            out[idx + 3] = 255;
-        }
-    }
-}
-
-// ===========================================================================
 // Scene compositor
 // ===========================================================================
 
@@ -441,6 +202,9 @@ fn plot_sprite(
 /// orbital depth, so rocks crossing the near side of the ring plot over those
 /// on the far side. Big rocks come through as lit sprites; the many small ones
 /// as depth-shaded specks. `t` advances the revolution + the sprite tumble.
+///
+/// There is nothing at the focus here, so the ring is drawn in one pass
+/// ([`Half::All`]) — `solar` splits the same walk either side of its bodies.
 pub fn render_belt(belt: &Belt, w: u32, h: u32, cam: &Camera, t: f32, out: &mut [u8]) {
     assert!(out.len() >= (w * h * 4) as usize);
     // The starfield is a fixed screen-space backdrop; its pan is the camera
@@ -450,39 +214,11 @@ pub fn render_belt(belt: &Belt, w: u32, h: u32, cam: &Camera, t: f32, out: &mut 
         paint_center(out, w, h, cam);
     }
 
-    let (wf, hf) = (w as f32, h as f32);
-    // Depth-sort a lightweight (depth, index) list back-to-front. Hundreds of
-    // entries — trivially cheap next to the per-pixel sprite work.
-    let mut order: Vec<(f32, u32)> = Vec::with_capacity(belt.rocks.len());
-    for (i, rk) in belt.rocks.iter().enumerate() {
-        let (_, _, depth) = rk.at(t, belt.spacing);
-        order.push((depth, i as u32));
-    }
-    order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    for (depth, i) in order {
-        let rk = &belt.rocks[i as usize];
-        let (wx, wy, _) = rk.at(t, belt.spacing);
-        let (sx, sy) = to_screen(wx, wy, cam, w, h);
-        // Near-side rocks read a hair larger, as if a touch closer.
-        let grow = 1.0 + 0.22 * depth.max(0.0);
-        let rad_px = rk.radius * belt.rock_size * grow * cam.zoom;
-        if rad_px < 0.25 {
-            continue;
-        }
-        // Cull rocks fully off-screen (crucial when zoomed in).
-        let e = rad_px * 1.5 + 2.0;
-        if sx + e < 0.0 || sx - e > wf || sy + e < 0.0 || sy - e > hf {
-            continue;
-        }
-        let shade = depth_shade(depth);
-        if rk.big {
-            let spin_a = rk.phase + rk.spin * t * TAU;
-            plot_sprite(out, w, h, sx, sy, rad_px.max(2.0), rk.tint, shade, rk.seed, spin_a);
-        } else {
-            plot_speck(out, w, h, sx, sy, rad_px, rk.tint, shade);
-        }
-    }
+    let mut order = Vec::with_capacity(belt.rocks.len());
+    paint_rocks(
+        out, &belt.rocks, &mut order, w, h, cam, t, belt.spacing, belt.rock_size, 1.0,
+        RockLight::Fixed(FIXED_SUN_DIR), Half::All, None,
+    );
 }
 
 // Browser (wasm) C-ABI glue — excluded from native builds. See wasm.rs.

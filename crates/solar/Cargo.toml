@@ -33,6 +33,11 @@ sun-core = { path = "../sun-core" }
 # on the rlib, not on `planet` itself: `planet` is a cdylib whose `#[no_mangle]`
 # C-ABI exports would collide with this crate's own in the wasm build.
 planet-core = { path = "../planet-core" }
+# THE asteroid renderer and THE comet renderer, shared verbatim with the
+# `asteroid` and `comet` demos. rlibs, not those cdylibs: their `#[no_mangle]`
+# C-ABI exports would collide with this crate's own in the wasm build.
+belt-core = { path = "../belt-core" }
+comet-core = { path = "../comet-core" }
 # Raw C-ABI glue for wasm.rs. Plain (non-optional) dep — it exports no C symbols
 # itself, so the wasm export set is unchanged; used only under target_arch=wasm32.
 wasm-abi = { path = "../wasm-abi" }
@@ -47,6 +52,8 @@ render-io = { path = "../render-io", optional = true }
 planet-core = { path = "../planet-core", features = ["gl"] }
 background-core = { path = "../background-core", features = ["gl"] }
 sun-core = { path = "../sun-core", features = ["gl"] }
+belt-core = { path = "../belt-core", features = ["gl"] }
+comet-core = { path = "../comet-core", features = ["gl"] }
 
 [dev-dependencies]
 # ...and for `cargo test`, which runs natively but must still cover the
@@ -55,6 +62,8 @@ sun-core = { path = "../sun-core", features = ["gl"] }
 planet-core = { path = "../planet-core", features = ["gl"] }
 background-core = { path = "../background-core", features = ["gl"] }
 sun-core = { path = "../sun-core", features = ["gl"] }
+belt-core = { path = "../belt-core", features = ["gl"] }
+comet-core = { path = "../comet-core", features = ["gl"] }
 
 [features]
 default = ["native"]

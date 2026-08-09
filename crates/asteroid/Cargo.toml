@@ -21,6 +21,10 @@ dither-core = { path = "../dither-core" }
 scene-core = { path = "../scene-core" }
 # The shared deep-space backdrop (ground + parallax stars).
 background-core = { path = "../background-core" }
+# THE rock renderer, shared verbatim with the belt `solar` puts between two
+# orbits. Depend on the rlib, not on `solar`: demo crates are cdylibs whose
+# `#[no_mangle]` exports would collide in the wasm build.
+belt-core = { path = "../belt-core" }
 image = { version = "0.25", default-features = false, features = ["png", "gif"], optional = true }
 # Shared C-ABI glue (macros + tiny helpers). Plain, non-optional dep so it's
 # present in the wasm build too; exports zero C symbols of its own.

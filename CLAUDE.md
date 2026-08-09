@@ -24,11 +24,14 @@ dependencies** (except `render-io`, which owns `image`/`gif`/`rayon`):
 | `background-core` | **The** backdrop — dithered ground, optional seeded nebula (baked + cached), parallax star layers. |
 | `planet-core` | **The** planet renderer — 26-type table, sphere shader, weather, rings, moons. |
 | `sun-core` | The compact star tile (granulation + corona). |
+| `belt-core` | **The** asteroid renderer — seeded annulus scatter, depth-lit specks, lumpy Lambert-lit sprites. One walk (`visit_rocks`) feeds both backends. |
+| `comet-core` | **The** comet — Kepler solve plus a head made entirely of one soft additive disc. One walk (`visit_splats`) feeds both backends. |
 | `wasm-abi` | `alloc`/`dealloc` + opaque-handle macros for the C ABI. |
 | `render-io` | GIF/contact-sheet/poster helpers, and the parallel GIF encoder. The only crate that touches `image`. |
 
 They stack in one direction only — `noise-core` → `dither-core`/`scene-core` →
-`background-core`/`planet-core`/`sun-core`. See the import table in `README.md`.
+`background-core`/`planet-core`/`sun-core`/`belt-core`/`comet-core`. See the import
+table in `README.md`.
 
 **Demo crates** — `planet`, `star`, `solar`, `moon`, `comet`, `asteroid`, `bird` —
 all have the same three faces:
@@ -57,6 +60,17 @@ of it. If you find yourself writing a "simpler" planet shader for a new crate,
 add a framing to `planet-core` instead — that duplication has been removed once
 already.
 
+**...and one rock renderer, and one comet.** `belt-core` and `comet-core` are the
+same rule applied to the debris: `asteroid` and `solar` draw the *same* rocks,
+`comet` and `solar` the *same* comets. A framing is a parameter, not a fork —
+`solar`'s belt is lit from the star at the centre rather than a fixed off-screen
+sun, and that is a `RockLight::At` against `RockLight::Fixed`, nothing more.
+Both crates are built the same way `background-core` builds its stars: **one walk**
+(`visit_rocks`, `visit_splats`) that decides what gets drawn, with a CPU consumer
+that plots and a GPU consumer that packs instance records. Add a consumer, never a
+second walk — that is the only thing keeping the two renderers from disagreeing
+about which rocks exist.
+
 **Bodies go through the compositor's clip, not a hand-rolled cull.** A scene
 draws a body by asking `scene_core::visible_tile_rect` where its tile lands, and
 passing that rect back into `render_tile_into` / `render_star_tile_into`. Two
@@ -79,16 +93,28 @@ in step: a rect that under-reports by a pixel leaves an unshaded seam only
 visible at the zoom levels nobody screenshots, which is what `scene-core`'s
 million-read sweep is there to catch.
 
-**The GLSL ports are the sanctioned second shaders.** Four `.glsl` files
+**The GLSL ports are the sanctioned second shaders.** Seven `.glsl` files
 re-implement pixel loops for WebGL2 — `noise-core/src/noise.glsl` (the prelude
 every one of them is concatenated after, carrying `#version` and the lattice
-kernels), plus `planet-core`'s, `background-core`'s and `sun-core`'s bodies.
-`dither-core/src/dither.glsl` rides along in the prelude. They earn the exception
+kernels), plus `planet-core`'s, `background-core`'s and `sun-core`'s bodies,
+`belt-core`'s two (`speck.glsl`, `rock.glsl`) and `comet-core`'s one
+(`splat.glsl`). `dither-core/src/dither.glsl` rides along in the prelude. They earn the exception
 by keeping the duplication to the shading: each crate's `gl_uniforms()` computes
 its tables, seeded constants and octave budgets in Rust and ships them as one
 float array, so `TYPES`/`SUNS`/`STAR_LAYERS` are *transported*, not copied — a
 new planet type still means one row. Two consequences:
 
+- The debris shaders have no uniform block — they are **instanced**, and their
+  wire format is the per-instance attribute layout (`stride 6` / `stride 16` /
+  `stride 6`), documented in each shader's header and pinned by each crate's
+  `glsl_attribute_layout_matches_the_rust`. The vertex shaders that read them live
+  in the JS (`crates/solar/web/index.html`) and in `scripts/verify-gl.mjs`, so
+  those two are a third and fourth place to keep in step. Two placements in there
+  are load-bearing and neither is obvious: a speck's quad is `plot_speck`'s rounded
+  block origin (the dither bias is a function of the PIXEL, so a quad one px wider
+  quantizes at coordinates the CPU never visits and the block changes *colour*),
+  and a splat below `DOT_RADIUS` collapses to one pixel in the vertex shader
+  because the CPU stops integrating there.
 - The `U_*` slot indices in the GLSL and the `GL_U_*` constants in Rust are a
   wire format. `glsl_slot_indices_match_the_rust` parses the `#define`s and pins
   them, because a slot off by one paints a planet with somebody else's colours
@@ -105,7 +131,7 @@ new planet type still means one row. Two consequences:
   per pixel where the CPU bakes it once per 8×8 cell and scrolls the sprite. At a
   zoom where the clouds fade the backdrop is byte-exact, which is how you know.
 - **It needs `npm i -g playwright`, and nothing runs it for you** — no CI, no
-  `package.json`. The 830 lines of GLSL are a second implementation whose only
+  `package.json`. The ~980 lines of GLSL are a second implementation whose only
   check is this script, so skipping it means shipping unverified. Its pass gate
   is also a *rate* (0.5%), so a handful of pixels can disagree by a lot and still
   pass; it warns when that rate is non-zero, so read the warning.
@@ -118,7 +144,20 @@ compare the two renderers pixel for pixel instead of approximately.
 **A GPU scene is a draw list, not pixels.** `solar::gl_bodies` emits one record
 per body — the destination rect from `dest_rect`, then that shader's uniform
 block — sorted back-to-front, and the JS draws a quad each with alpha blending.
-That *is* what `blit` was doing by hand. Two things to keep in step:
+That *is* what `blit` was doing by hand.
+
+**...and a population is an instance list.** A belt is hundreds of rocks and a
+comet is hundreds of discs, which fits neither shape: a point sprite cannot carry a
+rock's silhouette, and a quad per body would be hundreds of draw calls. So
+`gl_belt_specks` / `gl_belt_rocks` / `gl_comet_splats` emit one record per body and
+the JS draws each pass with `drawArraysInstanced` — four draws for a whole belt,
+one for a whole comet system, quad corners from `gl_VertexID` and every attribute
+at divisor 1. `solar` draws the belt in two halves (far before the bodies, near
+after) rather than interleaving it into the depth sort; that costs exactness where
+a planet crosses the belt, and BOTH renderers make the same simplification in the
+same order, which is the only reason they stay comparable pixel for pixel.
+
+Two things to keep in step:
 
 - The fragment shader maps its destination pixel back through the **same
   expression** `blit` uses (`int((dd + 0.5) / scale)`), which is what keeps
@@ -338,7 +377,16 @@ It is fast; run it.
   (26→90, 30→96, 40→120), so a dot crossing a bright star DARKENS it; the GPU's
   `blendFunc(ONE, ONE)` saturates at 255 instead. 62–1025 px/frame hit that
   ceiling at seeds 7/21 — real, ~0.04% of pixels, under `verify-gl`'s rate gate.
-  Unfixed. Reproduce by counting pixels at exactly `(90, 96, 120)`.
+  Unfixed. Reproduce by counting pixels at exactly `(90, 96, 120)`. The comets
+  gave it a few hundred more dots a frame to hit, and it is now the ONLY thing
+  `verify-gl --demo solar` reports past a quantization level (one pixel: CPU
+  `(90, 96, 120)` vs GPU `(156, 163, 189)`). If that harness ever grows a second
+  such pixel, check its colour before assuming it is this.
+- **The additive blend is exact, and stays exact by truncating.** `comet_core`'s
+  `add_px` truncates its addend to a whole 255th BEFORE adding; a float blend
+  would add first and round after. Half a 255th per disc is nothing, two hundred
+  discs into a plume it bands. `splat.glsl` therefore emits `toByte(...)` and an
+  `ONE, ONE` blend lands on the CPU's byte. Do not "simplify" that away.
 - **Headless virtual time starves workers.** `chromium --headless
   --virtual-time-budget` fast-forwards the main thread's timers but not worker
   threads, so the pooled CPU path never completes a frame and reads as a blank
@@ -356,6 +404,9 @@ It is fast; run it.
   `solar::ROSTER` with an orbital band.
 - **A star type** — one row in `STYPES`, `crates/star/src/lib.rs`.
 - **A star for a scene** — one row in `SUNS`, `crates/solar/src/lib.rs`.
+- **A rock albedo** — one row in `ROCK_TINTS`, `crates/belt-core/src/lib.rs`; it
+  reaches `asteroid` and `solar` at once.
+- **A dust-tail tint** — one row in `comet_core::DUST_TINTS`, likewise.
 
 ## Style
 

@@ -17,5 +17,9 @@ pixel-art scheme. **Follow comet** locks the camera to the head, which is the ca
 worth watching: the tail always points away from the star, so it swings through a
 half-turn as the comet rounds perihelion and is longest and brightest there.
 
-No `planet-core` dependency — the head and tail are their own shading over the
-shared noise, with the star tile composited behind.
+No `planet-core` dependency. The Kepler solve and the head — two anti-sunward
+plumes, a coma and a nucleus, all of them the same soft additive disc — live in
+[`comet-core`](../comet-core/README.md), shared verbatim with the comets
+[`solar`](../solar/README.md) puts on eccentric orbits inside a whole system. What
+this crate adds is the *framing*: one star at the focus filling the picture, a quiet
+two-layer sky, and a camera that can follow a head through perihelion.
